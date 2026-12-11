@@ -5,7 +5,6 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
 use App\Models\ServiceRecipe;
-use App\Models\ServiceRecipeItem;
 use App\Services\UnitConversionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -16,22 +15,88 @@ use Illuminate\Validation\ValidationException;
 class ServiceRecipeController extends Controller
 {
     public function __construct(
-        private readonly UnitConversionService $unitService = new UnitConversionService()
+        private readonly UnitConversionService $unitService = new UnitConversionService
     ) {}
+
+    /**
+     * Validate that every referenced product and variant belongs to the authorized business.
+     *
+     * @param  array<int, array<string, mixed>>  $items
+     */
+    private function assertProductsBelongToBusiness(string $businessId, ?string $serviceProductId, ?string $serviceVariantId, array $items): void
+    {
+        $productIds = [];
+        if ($serviceProductId !== null && $serviceProductId !== '') {
+            $productIds[] = $serviceProductId;
+        }
+        foreach ($items as $item) {
+            if (! empty($item['consumed_product_id'])) {
+                $productIds[] = (string) $item['consumed_product_id'];
+            }
+        }
+        $productIds = array_values(array_unique($productIds));
+
+        if (! empty($productIds)) {
+            $ownedCount = DB::table('products')
+                ->where('business_id', $businessId)
+                ->where('is_deleted', 0)
+                ->whereIn('id', $productIds)
+                ->count();
+
+            if ($ownedCount !== count($productIds)) {
+                throw ValidationException::withMessages([
+                    'product_id' => ['One or more referenced products do not belong to the authorized business.'],
+                ]);
+            }
+        }
+
+        $variantIds = [];
+        if ($serviceVariantId !== null && $serviceVariantId !== '') {
+            $variantIds[] = $serviceVariantId;
+        }
+        foreach ($items as $item) {
+            if (! empty($item['consumed_variant_id'])) {
+                $variantIds[] = (string) $item['consumed_variant_id'];
+            }
+        }
+        $variantIds = array_values(array_unique($variantIds));
+
+        if (! empty($variantIds)) {
+            $ownedVariants = DB::table('product_variants')
+                ->where('business_id', $businessId)
+                ->where('is_deleted', 0)
+                ->whereIn('id', $variantIds)
+                ->count();
+
+            if ($ownedVariants !== count($variantIds)) {
+                throw ValidationException::withMessages([
+                    'variant_id' => ['One or more referenced variants do not belong to the authorized business.'],
+                ]);
+            }
+        }
+    }
 
     /**
      * List all service recipes for the authenticated business.
      */
     public function index(Request $request): JsonResponse
     {
-        $businessId = $request->header('X-Business-Id') ?? $request->query('business_id');
-        if (!$businessId) {
-            $user = $request->user();
-            $businessId = $user ? $user->defaultBusinessId() : null;
+        $user = $request->user();
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
         }
 
-        if (!$businessId) {
+        $businessId = $request->header('X-Business-Id') ?? $request->query('business_id');
+        if (! $businessId) {
+            $businessId = $user->defaultBusinessId();
+        }
+
+        if (! $businessId) {
             return ApiResponse::error('Business ID is required.', 400);
+        }
+
+        if (! $user->canAccessBusiness((string) $businessId)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
         }
 
         $query = ServiceRecipe::with(['items', 'serviceProduct'])
@@ -56,16 +121,27 @@ class ServiceRecipeController extends Controller
      */
     public function show(string $id, Request $request): JsonResponse
     {
-        $businessId = $request->header('X-Business-Id') ?? $request->query('business_id');
-        $query = ServiceRecipe::with(['items', 'serviceProduct'])->where('id', $id)->where('is_deleted', false);
-
-        if ($businessId) {
-            $query->where('business_id', $businessId);
+        $user = $request->user();
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
         }
 
-        $recipe = $query->first();
-        if (!$recipe) {
+        $recipe = ServiceRecipe::with(['items', 'serviceProduct'])
+            ->where('id', $id)
+            ->where('is_deleted', false)
+            ->first();
+
+        if (! $recipe) {
             return ApiResponse::error('Service recipe not found.', 404);
+        }
+
+        if (! $user->canAccessBusiness((string) $recipe->business_id)) {
+            return ApiResponse::error('Unauthorized access to this service recipe.', 403, null, 'FORBIDDEN');
+        }
+
+        $requestedBusinessId = $request->header('X-Business-Id') ?? $request->query('business_id');
+        if ($requestedBusinessId && (string) $requestedBusinessId !== (string) $recipe->business_id) {
+            return ApiResponse::error('Service recipe does not belong to the specified business.', 403, null, 'FORBIDDEN');
         }
 
         return ApiResponse::success($recipe, 'Service recipe details retrieved successfully.');
@@ -76,8 +152,13 @@ class ServiceRecipeController extends Controller
      */
     public function store(Request $request): JsonResponse
     {
+        $user = $request->user();
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+
         $validated = $request->validate([
-            'business_id' => 'required|string|max:100',
+            'business_id' => 'nullable|string|max:100',
             'name' => 'required|string|max:255',
             'service_product_id' => 'required|string|max:100',
             'service_variant_id' => 'nullable|string|max:100',
@@ -91,9 +172,24 @@ class ServiceRecipeController extends Controller
             'items.*.conversion_factor' => 'nullable|numeric|min:0.000001',
         ]);
 
-        return DB::transaction(function () use ($validated, $request) {
-            $recipeId = 'RECIPE-' . strtoupper(Str::random(18));
-            $businessId = $validated['business_id'];
+        $businessId = trim((string) ($validated['business_id'] ?? $request->header('X-Business-Id') ?? $user->defaultBusinessId() ?? ''));
+        if ($businessId === '') {
+            return ApiResponse::error('Business ID is required.', 422);
+        }
+
+        if (! $user->canAccessBusiness($businessId)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+        }
+
+        $this->assertProductsBelongToBusiness(
+            $businessId,
+            $validated['service_product_id'],
+            $validated['service_variant_id'] ?? null,
+            $validated['items']
+        );
+
+        return DB::transaction(function () use ($validated, $businessId) {
+            $recipeId = 'RECIPE-'.strtoupper(Str::random(18));
             $now = now();
             $dbNow = $now->toDateTimeString();
             $nowIso = $now->toIso8601String();
@@ -109,7 +205,7 @@ class ServiceRecipeController extends Controller
                     'status' => $validated['status'] ?? 'ACTIVE',
                     'createdAt' => $nowIso,
                     'updatedAt' => $nowIso,
-                ]
+                ],
             ];
 
             DB::table('service_recipes')->insert([
@@ -126,28 +222,11 @@ class ServiceRecipeController extends Controller
                 'updated_at' => $dbNow,
             ]);
 
-            $savedItems = [];
-            foreach ($validated['items'] as $idx => $itemData) {
-                $itemId = 'RCI-' . strtoupper(Str::random(18));
+            foreach ($validated['items'] as $itemData) {
+                $itemId = 'RCI-'.strtoupper(Str::random(18));
                 $consumedQty = (float) $itemData['consumed_quantity'];
                 $convFactor = (float) ($itemData['conversion_factor'] ?? 1.0);
                 $baseQty = round($consumedQty * $convFactor, 3);
-
-                $itemPayload = [
-                    'fields' => [
-                        'id' => $itemId,
-                        'recipeId' => $recipeId,
-                        'consumedProductId' => $itemData['consumed_product_id'],
-                        'consumedVariantId' => $itemData['consumed_variant_id'] ?? null,
-                        'consumedQuantity' => $consumedQty,
-                        'unitId' => $itemData['unit_id'],
-                        'conversionFactor' => $convFactor,
-                        'baseQuantity' => $baseQty,
-                        'status' => 'ACTIVE',
-                        'createdAt' => $nowIso,
-                        'updatedAt' => $nowIso,
-                    ]
-                ];
 
                 DB::table('service_recipe_items')->insert([
                     'id' => $itemId,
@@ -163,11 +242,10 @@ class ServiceRecipeController extends Controller
                     'created_at' => $dbNow,
                     'updated_at' => $dbNow,
                 ]);
-
-                $savedItems[] = $itemId;
             }
 
             $created = ServiceRecipe::with('items')->find($recipeId);
+
             return ApiResponse::success($created, 'Service recipe created successfully.', 201);
         });
     }
@@ -177,9 +255,18 @@ class ServiceRecipeController extends Controller
      */
     public function update(string $id, Request $request): JsonResponse
     {
+        $user = $request->user();
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+
         $recipe = ServiceRecipe::where('id', $id)->where('is_deleted', false)->first();
-        if (!$recipe) {
+        if (! $recipe) {
             return ApiResponse::error('Service recipe not found.', 404);
+        }
+
+        if (! $user->canAccessBusiness((string) $recipe->business_id)) {
+            return ApiResponse::error('Unauthorized access to this service recipe.', 403, null, 'FORBIDDEN');
         }
 
         $validated = $request->validate([
@@ -196,17 +283,34 @@ class ServiceRecipeController extends Controller
             'items.*.conversion_factor' => 'nullable|numeric|min:0.000001',
         ]);
 
+        $this->assertProductsBelongToBusiness(
+            (string) $recipe->business_id,
+            $validated['service_product_id'] ?? null,
+            $validated['service_variant_id'] ?? null,
+            $validated['items'] ?? []
+        );
+
         return DB::transaction(function () use ($recipe, $validated) {
             $now = now();
             $dbNow = $now->toDateTimeString();
             $nowIso = $now->toIso8601String();
 
             $updateData = ['updated_at' => $dbNow];
-            if (isset($validated['name'])) $updateData['name'] = $validated['name'];
-            if (isset($validated['service_product_id'])) $updateData['service_product_id'] = $validated['service_product_id'];
-            if (array_key_exists('service_variant_id', $validated)) $updateData['service_variant_id'] = $validated['service_variant_id'];
-            if (array_key_exists('description', $validated)) $updateData['description'] = $validated['description'];
-            if (isset($validated['status'])) $updateData['status'] = $validated['status'];
+            if (isset($validated['name'])) {
+                $updateData['name'] = $validated['name'];
+            }
+            if (isset($validated['service_product_id'])) {
+                $updateData['service_product_id'] = $validated['service_product_id'];
+            }
+            if (array_key_exists('service_variant_id', $validated)) {
+                $updateData['service_variant_id'] = $validated['service_variant_id'];
+            }
+            if (array_key_exists('description', $validated)) {
+                $updateData['description'] = $validated['description'];
+            }
+            if (isset($validated['status'])) {
+                $updateData['status'] = $validated['status'];
+            }
 
             $p = is_array($recipe->payload) ? $recipe->payload : (json_decode($recipe->payload ?? '{}', true) ?: []);
             $f = $p['fields'] ?? [];
@@ -222,14 +326,12 @@ class ServiceRecipeController extends Controller
             DB::table('service_recipes')->where('id', $recipe->id)->update($updateData);
 
             if (isset($validated['items'])) {
-                // Soft-delete existing items
                 DB::table('service_recipe_items')
                     ->where('recipe_id', $recipe->id)
                     ->update(['is_deleted' => true, 'updated_at' => $dbNow]);
 
-                // Insert new items
                 foreach ($validated['items'] as $itemData) {
-                    $itemId = 'RCI-' . strtoupper(Str::random(18));
+                    $itemId = 'RCI-'.strtoupper(Str::random(18));
                     $consumedQty = (float) $itemData['consumed_quantity'];
                     $convFactor = (float) ($itemData['conversion_factor'] ?? 1.0);
                     $baseQty = round($consumedQty * $convFactor, 3);
@@ -252,6 +354,7 @@ class ServiceRecipeController extends Controller
             }
 
             $fresh = ServiceRecipe::with('items')->find($recipe->id);
+
             return ApiResponse::success($fresh, 'Service recipe updated successfully.');
         });
     }
@@ -259,11 +362,20 @@ class ServiceRecipeController extends Controller
     /**
      * Soft delete a service recipe.
      */
-    public function destroy(string $id): JsonResponse
+    public function destroy(string $id, Request $request): JsonResponse
     {
+        $user = $request->user();
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+
         $recipe = ServiceRecipe::where('id', $id)->where('is_deleted', false)->first();
-        if (!$recipe) {
+        if (! $recipe) {
             return ApiResponse::error('Service recipe not found.', 404);
+        }
+
+        if (! $user->canAccessBusiness((string) $recipe->business_id)) {
+            return ApiResponse::error('Unauthorized access to this service recipe.', 403, null, 'FORBIDDEN');
         }
 
         DB::transaction(function () use ($recipe) {

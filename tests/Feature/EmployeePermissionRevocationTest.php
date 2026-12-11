@@ -16,7 +16,7 @@ class EmployeePermissionRevocationTest extends TestCase
     {
         $admin = User::factory()->create(['phone' => '9876543210']);
         $admin->forceFill(['role' => 'ADMIN', 'status' => 'ACTIVE'])->save();
-        $this->createRole('role_manager', ['perm_inventory_view', 'perm_inventory_edit']);
+        $this->createRole('role_revocation_manager', ['perm_inventory_view', 'perm_inventory_edit']);
         $this->createPermission('perm_extra_create');
         $this->createPermission('perm_inventory_view');
         $this->createBusinessAndOutlet('business_1', 'outlet_1', (string) $admin->id);
@@ -24,7 +24,7 @@ class EmployeePermissionRevocationTest extends TestCase
         $response = $this->actingAs($admin)->postJson('/api/v1/employees', [
             'name' => 'Test Employee',
             'loginEnabled' => false,
-            'roleIds' => ['role_manager'],
+            'roleIds' => ['role_revocation_manager'],
             'permissionIds' => ['perm_extra_create'],
             'revoked_permission_ids' => ['perm_inventory_view'],
             'businessIds' => ['business_1'],
@@ -58,12 +58,12 @@ class EmployeePermissionRevocationTest extends TestCase
         $owner = User::factory()->create(['phone' => '9876543210']);
         $staff = User::factory()->create(['phone' => '9876543211']);
         $staff->forceFill(['role' => 'STAFF', 'status' => 'ACTIVE'])->save();
-        $this->createRole('role_manager', ['perm_inventory_view', 'perm_inventory_edit']);
+        $this->createRole('role_revocation_manager', ['perm_inventory_view', 'perm_inventory_edit']);
         $this->createPermission('perm_inventory_view');
         $this->createPermission('perm_inventory_edit');
         $this->createPermission('perm_reports_view');
         $this->createEmployee('employee_1', (string) $owner->id, (string) $staff->id, [
-            'roleIds' => ['role_manager'],
+            'roleIds' => ['role_revocation_manager'],
             'permissionIds' => ['perm_reports_view'],
             'revoked_permission_ids' => ['perm_inventory_view'],
         ]);
@@ -79,13 +79,13 @@ class EmployeePermissionRevocationTest extends TestCase
     {
         $admin = User::factory()->create(['phone' => '9876543210']);
         $admin->forceFill(['role' => 'ADMIN', 'status' => 'ACTIVE'])->save();
-        $this->createRole('role_manager', []);
+        $this->createRole('role_revocation_manager', []);
         $this->createPermission('perm_inventory_view');
         $this->createBusinessAndOutlet('business_1', 'outlet_1', (string) $admin->id);
         $this->createEmployee('employee_1', (string) $admin->id, '', [
             'name' => 'Before Update',
             'email' => 'employee@test.com',
-            'roleIds' => ['role_manager'],
+            'roleIds' => ['role_revocation_manager'],
             'permissionIds' => [],
             'revoked_permission_ids' => ['perm_inventory_view'],
             'businessIds' => ['business_1'],

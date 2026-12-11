@@ -63,6 +63,9 @@ class MySqlImportService
         if (! Schema::hasTable($table)) {
             throw new \InvalidArgumentException("Table '$table' does not exist.");
         }
+        if (in_array($table, UserDataScopeResolver::NEVER_EXPORT_TABLES, true)) {
+            throw new \InvalidArgumentException("Credential/session table '$table' cannot be imported.");
+        }
         if (in_array($table, UserDataScopeResolver::SYSTEM_TABLES, true) && $scope === 'user') {
             throw new \InvalidArgumentException("System table '$table' cannot be modified in user scope.");
         }
@@ -427,6 +430,10 @@ class MySqlImportService
             if (preg_match($pattern, $sql)) {
                 return true;
             }
+        }
+
+        if (preg_match('/\b(personal_access_tokens|password_reset_tokens|email_otps|sessions)\b/i', $sql)) {
+            return true;
         }
 
         if ($scope === 'user') {

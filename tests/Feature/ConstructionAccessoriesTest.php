@@ -53,6 +53,24 @@ class ConstructionAccessoriesTest extends TestCase
                 'businessId' => $this->businessId,
                 'ownerUid' => $this->owner->id,
                 'businessName' => 'Nubi Hardware & Accessories',
+                'businessTypeId' => 'BT-HARDWARE',
+            ]]),
+        ]);
+
+        DB::table('outlets')->insert([
+            'id' => $this->outletId,
+            'document_path' => "outlets/{$this->outletId}",
+            'business_id' => $this->businessId,
+            'outlet_id' => $this->outletId,
+            'status' => 'ACTIVE',
+            'is_deleted' => 0,
+            'created_at' => now(),
+            'updated_at' => now(),
+            'payload' => json_encode(['fields' => [
+                'outletId' => $this->outletId,
+                'businessId' => $this->businessId,
+                'ownerUid' => $this->owner->id,
+                'outletName' => 'Hardware Outlet 1',
             ]]),
         ]);
 

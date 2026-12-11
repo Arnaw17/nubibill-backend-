@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
 use App\Models\User;
 use App\Services\EmployeePermissionService;
+use App\Services\Subscription\SubscriptionLimitEnforcer;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -19,6 +20,7 @@ class EmployeeController extends Controller
         if (class_exists(SyncController::class)) {
             return SyncController::decodeFields($fields);
         }
+
         return $fields;
     }
 
@@ -351,6 +353,11 @@ class EmployeeController extends Controller
         if (! $this->hasActiveAssignments($roleIds, $permissionIds, $revokedPermissionIds)
             || ! $this->outletsBelongToBusinesses($outletIds, $businessIds)) {
             return ApiResponse::error('The selected roles, permissions, or outlets are unavailable.', 422, null, 'INVALID_ASSIGNMENT');
+        }
+
+        $limitEnforcer = app(SubscriptionLimitEnforcer::class);
+        foreach ($businessIds as $targetBusinessId) {
+            $limitEnforcer->enforceResourceLimit((string) $targetBusinessId, 'max_staff_users');
         }
 
         // Check duplicate email

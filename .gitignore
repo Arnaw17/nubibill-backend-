@@ -2,7 +2,12 @@
 .DS_Store
 .env
 .env.backup
+.env.local
+.env.*.local
 .env.production
+*.key
+*.p12
+*.pfx
 .phpactor.json
 .phpunit.result.cache
 /.codex

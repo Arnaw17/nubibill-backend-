@@ -8,6 +8,7 @@ use App\Jobs\SendFcmNotificationJob;
 use App\Services\EmployeePermissionService;
 use App\Services\InventoryStockService;
 use App\Services\InvoiceCreationService;
+use App\Services\Subscription\SubscriptionLimitEnforcer;
 use App\Services\UnitConversionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -389,8 +390,43 @@ class InvoiceController extends Controller
             'lines.*.attribute_values' => 'nullable|array',
         ]);
 
+        $user = $request->user();
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+
+        $businessId = $validated['business_id'];
+        if (! $user->canAccessBusiness($businessId)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+        }
+
+        $outletExists = DB::table('outlets')
+            ->where('id', $validated['outlet_id'])
+            ->where('business_id', $businessId)
+            ->where('is_deleted', 0)
+            ->exists();
+        if (! $outletExists) {
+            return ApiResponse::error('Outlet does not belong to this business.', 403, null, 'OUTLET_FORBIDDEN');
+        }
+
+        app(SubscriptionLimitEnforcer::class)
+            ->enforceResourceLimit($businessId, 'max_monthly_bills');
+
+        if (! empty($validated['customer_id'])) {
+            $customerRow = DB::table('customers')
+                ->where('id', $validated['customer_id'])
+                ->where('is_deleted', 0)
+                ->first();
+            if ($customerRow && (string) ($customerRow->business_id ?? '') !== (string) $businessId) {
+                return ApiResponse::error('Customer does not belong to this business.', 403, null, 'CUSTOMER_FORBIDDEN');
+            }
+            if (! $customerRow) {
+                return ApiResponse::error('Customer not found for this business.', 422, null, 'CUSTOMER_NOT_FOUND');
+            }
+        }
+
         $result = $this->invoiceCreator->finalizeInvoice(array_merge($validated, [
-            'user_id' => $request->user()?->id ?? 'SYSTEM',
+            'user_id' => (string) $user->id,
         ]));
 
         if (! empty($result['existing'])) {

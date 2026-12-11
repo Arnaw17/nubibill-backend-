@@ -45,12 +45,11 @@ RUN { \
 } > /etc/apache2/conf-available/limits.conf \
     && a2enconf limits
 
-# Set default environment variables for Render & Aiven MySQL Cloud
+# Set default environment variables (supply APP_KEY and DB_PASSWORD at runtime)
 ENV PORT=10000 \
     APP_NAME="NubiBill" \
     APP_ENV="production" \
     APP_DEBUG="false" \
-    APP_KEY="base64:eJKW2pJTRrDbAvja7Z8CtmRp6jmuBbtzmiJ7+LuLaGg=" \
     DB_CONNECTION="mysql" \
     DB_HOST="mysql-25266586-arnaw2017-455d.d.aivencloud.com" \
     DB_PORT="10591" \

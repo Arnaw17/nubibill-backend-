@@ -7,6 +7,7 @@ use App\Http\Responses\ApiResponse;
 use App\Models\User;
 use App\Services\DataTransfer\MySqlExportService;
 use App\Services\DataTransfer\MySqlImportService;
+use App\Services\MasterDataAuditService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -21,7 +22,19 @@ class SuperUserDataTransferController extends Controller
     public function __construct(
         private readonly MySqlExportService $exportService,
         private readonly MySqlImportService $importService,
+        private readonly MasterDataAuditService $auditService = new MasterDataAuditService,
     ) {}
+
+    private function recordAudit(string $module, string $recordId, string $action, ?array $details = null): void
+    {
+        try {
+            if (Schema::hasTable('audit_logs')) {
+                $this->auditService->log($module, $recordId, $action, null, $details);
+            }
+        } catch (\Throwable) {
+            // Never block transfer if optional audit table is unavailable in minimal test fixtures
+        }
+    }
 
     /**
      * List users (paginated) with their online session status for Data Backup & Restore.
@@ -154,6 +167,12 @@ class SuperUserDataTransferController extends Controller
                 ],
             );
 
+            $this->recordAudit('data_transfer_manifest', (string) ($validated['user_id'] ?? $validated['scope']), 'EXPORT_MANIFEST', [
+                'scope' => $validated['scope'],
+                'total_tables' => $manifest['total_tables'] ?? 0,
+                'total_rows' => $manifest['total_rows'] ?? 0,
+            ]);
+
             return ApiResponse::success($manifest, 'Export manifest generated.');
         } catch (\Throwable $e) {
             return ApiResponse::error('Failed to build export manifest: '.$e->getMessage(), 422);
@@ -234,6 +253,10 @@ class SuperUserDataTransferController extends Controller
                 filter_var($validated['include_system_tables'] ?? false, FILTER_VALIDATE_BOOLEAN),
             );
 
+            $this->recordAudit('data_transfer_import', 'whole_db', 'CLEAN_RESTORE_PREPARE', [
+                'cleared_tables' => $result['cleared_tables'] ?? 0,
+            ]);
+
             return ApiResponse::success($result, 'Target tables cleared for clean restore.');
         } catch (\Throwable $e) {
             return ApiResponse::error('Failed to prepare clean restore: '.$e->getMessage(), 422);
@@ -279,6 +302,12 @@ class SuperUserDataTransferController extends Controller
                     options: $options,
                 );
             }
+
+            $this->recordAudit('data_transfer_import', (string) ($validated['target_user_id'] ?? $validated['table'] ?? $validated['scope']), 'IMPORT_CHUNK', [
+                'scope' => $validated['scope'],
+                'format' => $validated['format'],
+                'processed' => $result['processed'] ?? $result['processed_rows'] ?? 0,
+            ]);
 
             return ApiResponse::success($result, 'Import chunk processed.');
         } catch (\Throwable $e) {
@@ -337,6 +366,11 @@ class SuperUserDataTransferController extends Controller
             'include_catalogue' => $includeCatalogue,
         ], now()->addMinutes(15));
 
+        $this->recordAudit('local_sql_dump', $jobId, 'REQUEST', [
+            'session_id' => $sessionId,
+            'target_user_id' => (string) $session->user_id,
+        ]);
+
         return ApiResponse::success($jobState, 'LocalSQL dump requested from online client.');
     }
 
@@ -381,6 +415,10 @@ class SuperUserDataTransferController extends Controller
         $manifest = json_decode((string) Storage::disk('local')->get($manifestPath), true) ?: [];
 
         if (empty($validated['table'])) {
+            $this->recordAudit('local_sql_dump', $jobId, 'LOCAL_SQL_MANIFEST_FETCH', [
+                'format' => $format,
+            ]);
+
             return ApiResponse::success([
                 'job_id' => $jobId,
                 'manifest' => $manifest,

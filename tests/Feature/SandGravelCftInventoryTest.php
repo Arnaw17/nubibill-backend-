@@ -57,6 +57,25 @@ class SandGravelCftInventoryTest extends TestCase
             ]]),
         ]);
 
+        foreach ([$this->outletA => 'Yard A', $this->outletB => 'Yard B'] as $oId => $oName) {
+            DB::table('outlets')->insert([
+                'id' => $oId,
+                'document_path' => "outlets/{$oId}",
+                'business_id' => $this->businessId,
+                'outlet_id' => $oId,
+                'status' => 'ACTIVE',
+                'is_deleted' => 0,
+                'created_at' => now(),
+                'updated_at' => now(),
+                'payload' => json_encode(['fields' => [
+                    'outletId' => $oId,
+                    'businessId' => $this->businessId,
+                    'ownerUid' => $this->owner->id,
+                    'outletName' => $oName,
+                ]]),
+            ]);
+        }
+
         DB::table('suppliers')->insert([
             'id' => 'sup_cft_1',
             'document_path' => 'suppliers/sup_cft_1',

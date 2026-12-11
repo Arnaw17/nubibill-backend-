@@ -2,9 +2,12 @@
 
 namespace App\Http\Controllers\Api\V1;
 
+use App\Exceptions\SubscriptionException;
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Services\EmployeePermissionService;
 use App\Services\InvoiceCreationService;
+use App\Services\Subscription\SubscriptionLimitEnforcer;
 use Carbon\Carbon;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Query\Builder;
@@ -42,6 +45,31 @@ class SyncController extends Controller
         'central_product_variants',
         'permissions',
         'roles',
+    ];
+
+    /** Internal security/subscription/auth tables that must never be writable via Sync APIs. */
+    private const PROTECTED_NON_SYNC_COLLECTIONS = [
+        'plans',
+        'plan_features',
+        'plan_limits',
+        'business_subscriptions',
+        'business_subscription_features',
+        'business_subscription_limits',
+        'business_feature_entitlements',
+        'business_limit_overrides',
+        'subscription_payments',
+        'subscription_payment_events',
+        'subscription_payment_attempts',
+        'subscription_audit_logs',
+        'business_license_tokens',
+        'license_signing_keys',
+        'payment_gateway_configs',
+        'audit_logs',
+        'personal_access_tokens',
+        'password_reset_tokens',
+        'sessions',
+        'email_otps',
+        'app_remote_feature_flags',
     ];
 
     private static function parseAppTimestamp(string $value): Carbon
@@ -188,10 +216,15 @@ class SyncController extends Controller
                     $collection = $parsed['collection'];
                     $id = $parsed['id'];
 
+                    if ($collection && in_array($collection, self::PROTECTED_NON_SYNC_COLLECTIONS, true)) {
+                        throw new AuthorizationException("Collection '{$collection}' cannot be modified via sync.");
+                    }
+
                     if ($collection && $id && Schema::hasTable($collection)) {
                         $existing = DB::table($collection)->where('id', $id)->first();
                         if ($existing) {
                             $this->authorizeSyncWrite($request, $collection, $id, [], $existing);
+                            $this->enforceSyncSubscription($collection, $existing, null, true, $request->user());
                         }
                         $deleteUpdate = [
                             'updated_at' => $now,
@@ -214,6 +247,10 @@ class SyncController extends Controller
                     $rawFields = $doc['fields'] ?? [];
                     $decoded = self::decodeFields($rawFields);
 
+                    if ($collection && in_array($collection, self::PROTECTED_NON_SYNC_COLLECTIONS, true)) {
+                        throw new AuthorizationException("Collection '{$collection}' cannot be modified via sync.");
+                    }
+
                     if ($collection && $id && Schema::hasTable($collection)) {
                         $businessId = $decoded['businessId'] ?? null;
                         $outletId = $decoded['outletId'] ?? null;
@@ -224,6 +261,7 @@ class SyncController extends Controller
 
                         $existing = DB::table($collection)->where('id', $id)->first();
                         $this->authorizeSyncWrite($request, $collection, $id, $decoded, $existing);
+                        $this->enforceSyncSubscription($collection, $existing, $decoded, false, $request->user());
                         $existingPayload = $existing ? (json_decode($existing->payload, true) ?: []) : [];
                         $existingDecoded = self::decodeFields($existingPayload['fields'] ?? []);
                         $mergedFields = array_merge($existingDecoded, $decoded);
@@ -266,6 +304,10 @@ class SyncController extends Controller
                 'commitTime' => $isoNow,
                 'writeResults' => $writeResults,
             ]);
+        } catch (SubscriptionException $e) {
+            DB::rollBack();
+
+            return $e->render($request);
         } catch (ValidationException $e) {
             DB::rollBack();
 
@@ -298,6 +340,80 @@ class SyncController extends Controller
                 ],
             ], 500);
         }
+    }
+
+    private function enforceSyncSubscription(string $collection, ?object $existing, ?array $decoded, bool $isDelete, ?User $actor = null): void
+    {
+        if (! Schema::hasTable('business_subscriptions')) {
+            return;
+        }
+
+        if ($collection === 'businesses' && ! $existing && ! $isDelete) {
+            return;
+        }
+
+        if (in_array($collection, ['users', 'system_error_analytics'], true)
+            || in_array($collection, self::GLOBAL_SYNC_COLLECTIONS, true)) {
+            return;
+        }
+
+        $businessId = (string) (
+            ($decoded['businessId'] ?? $decoded['business_id'] ?? null)
+            ?? ($existing->business_id ?? null)
+            ?? ($collection === 'businesses' ? ($existing->id ?? '') : '')
+        );
+
+        if ($businessId === '') {
+            if ($actor && $actor->isAdmin()) {
+                return;
+            }
+
+            throw new SubscriptionException(
+                'A valid business_id scope is required for operational sync writes.',
+                'BUSINESS_CONTEXT_REQUIRED',
+                422
+            );
+        }
+
+        $enforcer = app(SubscriptionLimitEnforcer::class);
+        $featureMap = [
+            'storage_locations' => ['inventory.godowns'],
+            'inventory_batches' => ['inventory.batches'],
+            'inventory_batch_movements' => ['inventory.batches'],
+            'staff_attendance_events' => ['hr.attendance_face'],
+        ];
+
+        $requiredFeatures = $featureMap[$collection] ?? [];
+        if ($collection === 'invoices' && ! $isDelete && $existing === null) {
+            $status = strtoupper((string) ($decoded['status'] ?? 'ACTIVE'));
+            if ($status !== 'CANCELLED') {
+                $requiredFeatures = ['pos.basic'];
+            }
+        }
+
+        if ($requiredFeatures !== []) {
+            $enforcer->ensureAnyFeatureEnabled($businessId, $requiredFeatures);
+        } else {
+            $enforcer->ensureActiveSubscription($businessId);
+        }
+
+        if ($isDelete || $existing !== null) {
+            return;
+        }
+
+        $status = strtoupper((string) ($decoded['status'] ?? 'ACTIVE'));
+        $isDeleted = ! empty($decoded['isDeleted']) || $status === 'DELETED';
+        if ($isDeleted) {
+            return;
+        }
+
+        match ($collection) {
+            'outlets' => $enforcer->enforceResourceLimit($businessId, 'max_outlets'),
+            'employees' => $enforcer->enforceResourceLimit($businessId, 'max_staff_users'),
+            'products' => $enforcer->enforceResourceLimit($businessId, 'max_products'),
+            'invoices' => $status !== 'CANCELLED' ? $enforcer->enforceResourceLimit($businessId, 'max_monthly_bills') : null,
+            default => null,
+        };
     }
 
     private function enforceSyncedInvoicePurchaseFloor(string $businessId, array $items): void
@@ -410,22 +526,46 @@ class SyncController extends Controller
             }
         } elseif ($table === 'inventory_batches') {
             if (Schema::hasColumn($table, 'batch_number')) {
-                $row['batch_number'] = $decoded['batchNumber'] ?? $decoded['batch_number'] ?? ($existing->batch_number ?? null);
+                $row['batch_number'] = $decoded['batchNumber']
+                    ?? $decoded['batch_number']
+                    ?? $decoded['internalBatchNo']
+                    ?? ($existing->batch_number ?? null);
             }
             if (Schema::hasColumn($table, 'cost_per_base_unit')) {
-                $row['cost_per_base_unit'] = isset($decoded['costPerBaseUnit']) ? (int) $decoded['costPerBaseUnit'] : (isset($decoded['cost_per_base_unit']) ? (int) $decoded['cost_per_base_unit'] : ($existing->cost_per_base_unit ?? null));
+                $rawCost = $decoded['costPerBaseUnit']
+                    ?? $decoded['cost_per_base_unit']
+                    ?? $decoded['unitCost']
+                    ?? null;
+                $row['cost_per_base_unit'] = $rawCost !== null
+                    ? (int) $rawCost
+                    : ($existing->cost_per_base_unit ?? null);
             }
             if (Schema::hasColumn($table, 'initial_quantity')) {
-                $row['initial_quantity'] = isset($decoded['initialQuantity']) ? (float) $decoded['initialQuantity'] : (isset($decoded['initialQty']) ? (float) $decoded['initialQty'] : (isset($decoded['quantity']) ? (float) $decoded['quantity'] : ($existing->initial_quantity ?? null)));
+                $rawInitial = $decoded['initialQuantity']
+                    ?? $decoded['initialQty']
+                    ?? $decoded['receivedQty']
+                    ?? $decoded['quantity']
+                    ?? null;
+                $row['initial_quantity'] = $rawInitial !== null
+                    ? (float) $rawInitial
+                    : (float) ($existing->initial_quantity ?? 0.0);
             }
             if (Schema::hasColumn($table, 'remaining_quantity')) {
-                $row['remaining_quantity'] = isset($decoded['remainingQuantity']) ? (float) $decoded['remainingQuantity'] : (isset($decoded['remainingQty']) ? (float) $decoded['remainingQty'] : ($row['initial_quantity'] ?? ($existing->remaining_quantity ?? null)));
+                $rawRemaining = $decoded['remainingQuantity']
+                    ?? $decoded['remainingQty']
+                    ?? $decoded['availableQty']
+                    ?? null;
+                $row['remaining_quantity'] = $rawRemaining !== null
+                    ? (float) $rawRemaining
+                    : (float) ($row['initial_quantity'] ?? ($existing->remaining_quantity ?? 0.0));
             }
             if (Schema::hasColumn($table, 'mfg_date')) {
-                $row['mfg_date'] = !empty($decoded['mfgDate']) ? date('Y-m-d', strtotime($decoded['mfgDate'])) : ($existing->mfg_date ?? null);
+                $rawMfg = $decoded['mfgDate'] ?? $decoded['manufacturingDate'] ?? null;
+                $row['mfg_date'] = ! empty($rawMfg) ? date('Y-m-d', strtotime((string) $rawMfg)) : ($existing->mfg_date ?? null);
             }
             if (Schema::hasColumn($table, 'exp_date')) {
-                $row['exp_date'] = !empty($decoded['expDate']) ? date('Y-m-d', strtotime($decoded['expDate'])) : ($existing->exp_date ?? null);
+                $rawExp = $decoded['expDate'] ?? $decoded['expiryDate'] ?? null;
+                $row['exp_date'] = ! empty($rawExp) ? date('Y-m-d', strtotime((string) $rawExp)) : ($existing->exp_date ?? null);
             }
         } elseif ($table === 'service_recipes') {
             if (Schema::hasColumn($table, 'name')) {
@@ -500,7 +640,31 @@ class SyncController extends Controller
             $row['business_id'] = $decoded['businessId'] ?? ($existing->business_id ?? null);
         }
         if (Schema::hasColumn($table, 'outlet_id')) {
-            $row['outlet_id'] = $decoded['outletId'] ?? ($existing->outlet_id ?? null);
+            $resolvedOutletId = $decoded['outletId'] ?? ($existing->outlet_id ?? null);
+            if ($table === 'stock_balances'
+                && strtoupper((string) ($decoded['locationType'] ?? '')) === 'GODOWN'
+                && ! empty($decoded['locationId'])
+                && ($resolvedOutletId === null || $resolvedOutletId === '')
+                && Schema::hasTable('storage_locations')) {
+                $godownQuery = DB::table('storage_locations')
+                    ->where('id', (string) $decoded['locationId'])
+                    ->where('is_deleted', 0);
+                $rowBusinessId = $row['business_id'] ?? ($decoded['businessId'] ?? ($existing->business_id ?? null));
+                if (is_string($rowBusinessId) && $rowBusinessId !== '' && Schema::hasColumn('storage_locations', 'business_id')) {
+                    $godownQuery->where('business_id', $rowBusinessId);
+                }
+                $godownRow = $godownQuery->first();
+                if ($godownRow) {
+                    $gFields = $this->payloadFields($godownRow);
+                    $gStatus = strtoupper((string) ($godownRow->status ?? $gFields['status'] ?? 'ACTIVE'));
+                    $gOutlet = $godownRow->outlet_id ?? ($gFields['outletId'] ?? null);
+                    $gScope = strtoupper((string) ($gFields['godownScope'] ?? ($gOutlet ? 'OUTLET' : 'CENTRAL')));
+                    if ($gStatus !== 'INACTIVE' && $gStatus !== 'DELETED' && $gScope === 'OUTLET' && is_string($gOutlet) && $gOutlet !== '') {
+                        $resolvedOutletId = $gOutlet;
+                    }
+                }
+            }
+            $row['outlet_id'] = $resolvedOutletId;
         }
         if (Schema::hasColumn($table, 'tenant_id')) {
             $row['tenant_id'] = $decoded['tenantId'] ?? ($existing->tenant_id ?? null);
@@ -543,6 +707,7 @@ class SyncController extends Controller
                         $map[$t][$c] = true;
                     }
                 }
+
                 return $map;
             });
         } catch (\Throwable $e) {
@@ -555,13 +720,15 @@ class SyncController extends Controller
     private function tableExists(string $table): bool
     {
         $map = $this->getTableColumnsMap();
-        return !empty($map) ? isset($map[$table]) : Schema::hasTable($table);
+
+        return ! empty($map) ? isset($map[$table]) : Schema::hasTable($table);
     }
 
     private function columnExists(string $table, string $column): bool
     {
         $map = $this->getTableColumnsMap();
-        return !empty($map) ? isset($map[$table][$column]) : Schema::hasColumn($table, $column);
+
+        return ! empty($map) ? isset($map[$table][$column]) : Schema::hasColumn($table, $column);
     }
 
     /**
@@ -668,10 +835,30 @@ class SyncController extends Controller
      */
     public function createDocument(Request $request, string $collection, ?string $id = null): JsonResponse
     {
+        if (in_array($collection, self::PROTECTED_NON_SYNC_COLLECTIONS, true)) {
+            return response()->json([
+                'error' => [
+                    'code' => 403,
+                    'message' => "Collection '{$collection}' cannot be modified via sync.",
+                    'status' => 'PERMISSION_DENIED',
+                ],
+            ], 403);
+        }
+
         $id = $id ?: ($request->query('documentId') ?: $request->input('id'));
         $rawFields = $request->input('fields', []);
         $decoded = self::decodeFields($rawFields);
         $table = $this->resolveTable($collection);
+
+        if ($table !== null && in_array($table, self::PROTECTED_NON_SYNC_COLLECTIONS, true)) {
+            return response()->json([
+                'error' => [
+                    'code' => 403,
+                    'message' => "Collection '{$collection}' cannot be modified via sync.",
+                    'status' => 'PERMISSION_DENIED',
+                ],
+            ], 403);
+        }
 
         if (! $table && $collection === 'system_error_analytics') {
             $this->authorizeSyncWrite($request, $collection, (string) ($id ?? $decoded['id'] ?? ''), $decoded, null);
@@ -725,15 +912,33 @@ class SyncController extends Controller
             'fields' => $rawFields,
         ];
 
-        $existing = DB::table($table)->where('id', $id)->first();
-        $this->authorizeSyncWrite($request, $table, $id, $decoded, $existing);
-        $row = $this->mapRowColumns($table, $id, $docPath, $decoded, $payload, $existing, $now);
+        try {
+            $row = DB::transaction(function () use ($request, $table, $id, $docPath, $decoded, $payload, $now): array {
+                $existing = DB::table($table)->where('id', $id)->lockForUpdate()->first();
+                $this->authorizeSyncWrite($request, $table, $id, $decoded, $existing);
+                $this->enforceSyncSubscription($table, $existing, $decoded, false, $request->user());
 
-        if ($existing) {
-            DB::table($table)->where('id', $id)->update($row);
-        } else {
-            $row['created_at'] = isset($decoded['createdAt']) ? self::parseAppTimestamp((string) $decoded['createdAt']) : $now;
-            DB::table($table)->insert($row);
+                $row = $this->mapRowColumns($table, $id, $docPath, $decoded, $payload, $existing, $now);
+
+                if ($existing) {
+                    DB::table($table)->where('id', $id)->update($row);
+                } else {
+                    $row['created_at'] = isset($decoded['createdAt']) ? self::parseAppTimestamp((string) $decoded['createdAt']) : $now;
+                    DB::table($table)->insert($row);
+                }
+
+                return $row;
+            });
+        } catch (SubscriptionException $e) {
+            return $e->render($request);
+        } catch (AuthorizationException $e) {
+            return response()->json([
+                'error' => [
+                    'code' => 403,
+                    'message' => 'This sync write is not authorized for the requested scope.',
+                    'status' => 'PERMISSION_DENIED',
+                ],
+            ], 403);
         }
 
         return response()->json([
@@ -1115,7 +1320,17 @@ class SyncController extends Controller
                 [],
                 $businessId ? (string) $businessId : null,
             );
-            if ($outletId && $this->columnExists($table, 'outlet_id')) {
+            $isStaffStrictLocation = strtoupper((string) $user->role) === 'STAFF'
+                && in_array($table, ['stock_balances', 'storage_locations'], true);
+            if ($outletId && $isStaffStrictLocation) {
+                $this->applyStaffOutletLocationScope(
+                    $user,
+                    $query,
+                    $table,
+                    $businessId ? [(string) $businessId] : $user->authorizedBusinessIds(),
+                    (string) $outletId,
+                );
+            } elseif ($outletId && $this->columnExists($table, 'outlet_id')) {
                 $query->where(function (Builder $outletScope) use ($outletId): void {
                     $outletScope->whereNull('outlet_id')->orWhere('outlet_id', $outletId);
                 });
@@ -1177,6 +1392,7 @@ class SyncController extends Controller
                             ? Carbon::parse($row->updated_at)->toIso8601String()
                             : $now,
                     ];
+
                     continue;
                 }
 
@@ -1287,6 +1503,13 @@ class SyncController extends Controller
         if ($businessId !== null && $outletBusinessId !== $businessId) {
             throw new AuthorizationException('The requested outlet is not part of the requested business.');
         }
+
+        if (strtoupper((string) $user->role) === 'STAFF' && Schema::hasTable('employees')) {
+            $perms = new EmployeePermissionService;
+            if (! $perms->isWithinAssignedScope($user, $outletBusinessId, $outletId)) {
+                throw new AuthorizationException('The requested outlet is not assigned to this employee.');
+            }
+        }
     }
 
     private function authorizeSyncRead(Request $request, string $table, string $collection, object $row): void
@@ -1306,6 +1529,11 @@ class SyncController extends Controller
             : (string) ($row->business_id ?? $fields['businessId'] ?? '');
         if ($businessId !== '') {
             $this->assertBusinessAccess($user, $businessId);
+            if (in_array($table, ['stock_balances', 'storage_locations'], true)
+                && strtoupper((string) $user->role) === 'STAFF') {
+                $this->assertStaffStockOrLocationAccess($user, $table, $businessId, $fields, $row);
+            }
+
             return;
         }
 
@@ -1377,6 +1605,12 @@ class SyncController extends Controller
         }
         if ($businessId !== '') {
             $this->assertBusinessAccess($user, $businessId);
+            if (in_array($table, ['stock_balances', 'storage_locations'], true)
+                && strtoupper((string) $user->role) === 'STAFF') {
+                $this->assertStaffStockOrLocationAccess($user, $table, $businessId, $incomingFields, $existing);
+
+                return;
+            }
             $outletId = $incomingFields['outletId'] ?? $existingFields['outletId'] ?? $existing->outlet_id ?? null;
             if (is_string($outletId) && $outletId !== '') {
                 $this->assertOutletAccess($user, $outletId, $businessId);
@@ -1517,10 +1751,211 @@ class SyncController extends Controller
                 $scope->whereRaw('1 = 0');
             }
         });
+
+        if (in_array($table, ['stock_balances', 'storage_locations'], true)
+            && strtoupper((string) $user->role) === 'STAFF') {
+            $this->applyStaffOutletLocationScope($user, $query, $table, $allowedBusinessIds);
+        }
+    }
+
+    /**
+     * @param  list<string>  $businessIds
+     * @return list<string>
+     */
+    private function staffAuthorizedOutlets(User $user, array $businessIds, ?string $requestedOutletId = null): array
+    {
+        if (! Schema::hasTable('employees')) {
+            return [];
+        }
+
+        $perms = new EmployeePermissionService;
+        $assignedOutlets = [];
+        foreach ($businessIds as $bId) {
+            foreach ($perms->assignedOutletIds($user, (string) $bId) as $oId) {
+                $assignedOutlets[] = $oId;
+            }
+        }
+        $assignedOutlets = array_values(array_unique($assignedOutlets));
+
+        if ($requestedOutletId !== null && $requestedOutletId !== '') {
+            return in_array($requestedOutletId, $assignedOutlets, true) ? [$requestedOutletId] : [];
+        }
+
+        return $assignedOutlets;
+    }
+
+    /**
+     * Active, non-deleted storage locations explicitly assigned to any outlet in $outletIds
+     * (excluding CENTRAL Godowns, INACTIVE/DELETED locations, and unassigned/foreign outlets).
+     *
+     * @param  list<string>  $businessIds
+     * @param  list<string>  $outletIds
+     * @return list<string>
+     */
+    private function staffAuthorizedStorageLocationIds(array $businessIds, array $outletIds, bool $godownsOnly = false): array
+    {
+        if ($businessIds === [] || $outletIds === [] || ! Schema::hasTable('storage_locations')) {
+            return [];
+        }
+
+        $query = DB::table('storage_locations');
+        if ($this->columnExists('storage_locations', 'business_id')) {
+            $query->whereIn('business_id', $businessIds);
+        }
+        if ($this->columnExists('storage_locations', 'is_deleted')) {
+            $query->where('is_deleted', 0);
+        }
+
+        $allowed = [];
+        foreach ($query->get() as $gRow) {
+            $gFields = $this->payloadFields($gRow);
+            $gBus = (string) ($gRow->business_id ?? $gFields['businessId'] ?? '');
+            if (! in_array($gBus, $businessIds, true)) {
+                continue;
+            }
+            $gDeleted = (isset($gRow->is_deleted) && (int) $gRow->is_deleted === 1)
+                || (($gFields['isDeleted'] ?? false) === true);
+            $gStatus = strtoupper((string) ($gRow->status ?? $gFields['status'] ?? 'ACTIVE'));
+            if ($gDeleted || $gStatus === 'INACTIVE' || $gStatus === 'DELETED') {
+                continue;
+            }
+            $gType = strtoupper((string) ($gFields['type'] ?? 'GODOWN'));
+            if ($godownsOnly && $gType !== 'GODOWN') {
+                continue;
+            }
+            $gOutlet = (string) ($gRow->outlet_id ?? $gFields['outletId'] ?? '');
+            $gScope = strtoupper((string) ($gFields['godownScope'] ?? ($gOutlet !== '' ? 'OUTLET' : 'CENTRAL')));
+            if (($gType === 'GODOWN' && $gScope === 'CENTRAL') || $gOutlet === '' || ! in_array($gOutlet, $outletIds, true)) {
+                continue;
+            }
+            $allowed[] = (string) ($gRow->id ?? $gFields['storageLocationId'] ?? '');
+        }
+
+        return array_values(array_filter(array_unique($allowed), fn (string $id): bool => $id !== ''));
+    }
+
+    /**
+     * Strict fail-closed STAFF scope for stock_balances and storage_locations:
+     * never treats NULL outlet_id as authorized on its own.
+     *
+     * @param  list<string>  $businessIds
+     */
+    private function applyStaffOutletLocationScope(
+        User $user,
+        Builder $query,
+        string $table,
+        array $businessIds,
+        ?string $requestedOutletId = null,
+    ): void {
+        $allowedOutlets = $this->staffAuthorizedOutlets($user, $businessIds, $requestedOutletId);
+        if ($allowedOutlets === [] || ! $this->columnExists($table, 'outlet_id')) {
+            $query->whereRaw('1 = 0');
+
+            return;
+        }
+
+        if ($table === 'storage_locations') {
+            $allowedLocations = $this->staffAuthorizedStorageLocationIds($businessIds, $allowedOutlets);
+            if ($allowedLocations === []) {
+                $query->whereRaw('1 = 0');
+
+                return;
+            }
+            $query->whereIn('id', $allowedLocations);
+
+            return;
+        }
+
+        // stock_balances: allow counter balances strictly in $allowedOutlets, OR
+        // GODOWN balances explicitly backed by an active OUTLET-scoped Godown in $allowedOutlets.
+        $allowedGodownIds = $this->staffAuthorizedStorageLocationIds($businessIds, $allowedOutlets, true);
+        $hasLocType = $this->columnExists($table, 'location_type');
+        $hasLocId = $this->columnExists($table, 'location_id');
+        if ($this->columnExists($table, 'status')) {
+            $query->where('status', '!=', 'INACTIVE')->where('status', '!=', 'DELETED');
+        }
+        $query->where(function (Builder $staffScope) use ($allowedOutlets, $allowedGodownIds, $hasLocType, $hasLocId): void {
+            $staffScope->where(function (Builder $direct) use ($allowedOutlets, $hasLocType): void {
+                $direct->whereIn('outlet_id', $allowedOutlets);
+                if ($hasLocType) {
+                    $direct->where(function (Builder $lt): void {
+                        $lt->whereNull('location_type')->orWhere('location_type', '!=', 'GODOWN');
+                    });
+                }
+            });
+            if ($hasLocType && $hasLocId && $allowedGodownIds !== []) {
+                $staffScope->orWhere(function (Builder $gdn) use ($allowedOutlets, $allowedGodownIds): void {
+                    $gdn->where('location_type', 'GODOWN')
+                        ->whereIn('location_id', $allowedGodownIds)
+                        ->where(function (Builder $gdnOutlet) use ($allowedOutlets): void {
+                            $gdnOutlet->whereNull('outlet_id')->orWhereIn('outlet_id', $allowedOutlets);
+                        });
+                });
+            }
+        });
+    }
+
+    private function assertStaffStockOrLocationAccess(
+        User $user,
+        string $table,
+        string $businessId,
+        array $fields,
+        ?object $existing = null,
+    ): void {
+        $existingFields = $existing ? $this->payloadFields($existing) : [];
+        $allowedOutlets = $this->staffAuthorizedOutlets($user, [$businessId]);
+        if ($allowedOutlets === []) {
+            throw new AuthorizationException('No active outlet assignment authorizes this operation.');
+        }
+
+        $status = strtoupper((string) ($fields['status'] ?? ($existing->status ?? ($existingFields['status'] ?? 'ACTIVE'))));
+        if ($status === 'INACTIVE' || $status === 'DELETED') {
+            throw new AuthorizationException('Inactive or deleted inventory records cannot be synced by staff.');
+        }
+
+        $outletId = trim((string) ($fields['outletId'] ?? ($existing->outlet_id ?? ($existingFields['outletId'] ?? ''))));
+
+        if ($table === 'storage_locations') {
+            $type = strtoupper((string) ($fields['type'] ?? ($existingFields['type'] ?? 'GODOWN')));
+            $scope = strtoupper((string) ($fields['godownScope'] ?? ($existingFields['godownScope'] ?? ($outletId !== '' ? 'OUTLET' : 'CENTRAL'))));
+            if ($type === 'GODOWN' && $scope === 'CENTRAL') {
+                throw new AuthorizationException('Central Godowns are not accessible to staff.');
+            }
+            if ($outletId === '' || ! in_array($outletId, $allowedOutlets, true)) {
+                throw new AuthorizationException('The storage location outlet is not assigned to this employee.');
+            }
+            $this->assertOutletAccess($user, $outletId, $businessId);
+
+            return;
+        }
+
+        // stock_balances
+        $locationType = strtoupper((string) ($fields['locationType'] ?? ($existing->location_type ?? ($existingFields['locationType'] ?? ''))));
+        $locationId = trim((string) ($fields['locationId'] ?? ($existing->location_id ?? ($existingFields['locationId'] ?? ''))));
+
+        if ($locationType === 'GODOWN') {
+            if ($locationId === '') {
+                throw new AuthorizationException('Malformed Godown stock balance cannot be accessed by staff.');
+            }
+            $allowedGodownIds = $this->staffAuthorizedStorageLocationIds([$businessId], $allowedOutlets, true);
+            if (! in_array($locationId, $allowedGodownIds, true)) {
+                throw new AuthorizationException('The requested Godown balance is not assigned to this employee.');
+            }
+            if ($outletId !== '' && ! in_array($outletId, $allowedOutlets, true)) {
+                throw new AuthorizationException('The stock balance outlet does not match the employee scope.');
+            }
+
+            return;
+        }
+
+        if ($outletId === '' || ! in_array($outletId, $allowedOutlets, true)) {
+            throw new AuthorizationException('Stock balance without an assigned outlet cannot be accessed by staff.');
+        }
+        $this->assertOutletAccess($user, $outletId, $businessId);
     }
 
     /** @param array<string, mixed> $structured
-     *  @return list<string>
+     * @return list<string>
      */
     private function requestedBusinessIds(array $structured): array
     {
@@ -1564,6 +1999,7 @@ class SyncController extends Controller
     private function payloadFields(object $row): array
     {
         $payload = json_decode((string) ($row->payload ?? ''), true) ?: [];
+
         return self::decodeFields($payload['fields'] ?? []);
     }
 

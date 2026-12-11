@@ -106,7 +106,16 @@ class SuperUserControlTest extends TestCase
             ->postJson('/api/v1/telemetry/heartbeat', [
                 'session_id' => 'session-owner-2',
             ]);
-        $heartbeat->assertOk()->assertJsonPath('data.is_terminated', true);
+        $heartbeat->assertStatus(401);
+
+        // Even with a freshly issued token, the terminated session cannot be revived.
+        auth()->forgetGuards();
+        $freshOwnerToken = $owner->createToken('owner-fresh')->plainTextToken;
+        $freshHeartbeat = $this->withToken($freshOwnerToken)
+            ->postJson('/api/v1/telemetry/heartbeat', [
+                'session_id' => 'session-owner-2',
+            ]);
+        $freshHeartbeat->assertOk()->assertJsonPath('data.is_terminated', true);
 
         $this->assertSame(
             'TERMINATED',

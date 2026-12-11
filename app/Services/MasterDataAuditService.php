@@ -11,12 +11,8 @@ class MasterDataAuditService
     /**
      * Log a master data management action.
      *
-     * @param string $module e.g. 'business_types', 'outlet_types', 'categories', 'subcategories', 'brands'
-     * @param string $recordId
-     * @param string $action CREATE, UPDATE, ACTIVATE, DEACTIVATE, DELETE
-     * @param array|null $previousValues
-     * @param array|null $updatedValues
-     * @return AuditLog
+     * @param  string  $module  e.g. 'business_types', 'outlet_types', 'categories', 'subcategories', 'brands'
+     * @param  string  $action  CREATE, UPDATE, ACTIVATE, DEACTIVATE, DELETE
      */
     public function log(
         string $module,
@@ -27,15 +23,15 @@ class MasterDataAuditService
     ): AuditLog {
         $user = Auth::user();
         $adminId = $user ? (string) $user->id : 'SUPER_ADMIN';
-        $logId = 'AUDIT-' . strtoupper(Str::random(16));
+        $logId = 'AUDIT-'.strtoupper(Str::random(16));
         $now = now();
 
         $payload = [
             'fields' => [
                 'id' => $logId,
                 'superAdminId' => $adminId,
-                'superAdminName' => $user->name ?? 'Super Admin',
-                'superAdminEmail' => $user->email ?? 'admin@nubibilling.com',
+                'superAdminName' => $user->name ?? 'System',
+                'superAdminEmail' => $user?->email,
                 'module' => $module,
                 'recordId' => $recordId,
                 'action' => strtoupper($action),

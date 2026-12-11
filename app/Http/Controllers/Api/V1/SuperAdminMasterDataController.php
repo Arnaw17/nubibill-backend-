@@ -52,37 +52,37 @@ class SuperAdminMasterDataController extends Controller
     {
         $totalBusinessTypes = BusinessType::where('is_deleted', false)->count();
         $activeBusinessTypes = BusinessType::where('is_deleted', false)
-            ->where(fn($q) => $q->where('status', 'active')->orWhere('status', 'ACTIVE'))
+            ->where(fn ($q) => $q->where('status', 'active')->orWhere('status', 'ACTIVE'))
             ->count();
         $inactiveBusinessTypes = $totalBusinessTypes - $activeBusinessTypes;
 
         $totalOutletTypes = BusinessSubType::where('is_deleted', false)->count();
         $activeOutletTypes = BusinessSubType::where('is_deleted', false)
-            ->where(fn($q) => $q->where('status', 'active')->orWhere('status', 'ACTIVE'))
+            ->where(fn ($q) => $q->where('status', 'active')->orWhere('status', 'ACTIVE'))
             ->count();
         $inactiveOutletTypes = $totalOutletTypes - $activeOutletTypes;
 
         $totalCategories = ProductCategory::where('is_deleted', false)->count();
         $activeCategories = ProductCategory::where('is_deleted', false)
-            ->where(fn($q) => $q->where('status', 'active')->orWhere('status', 'ACTIVE'))
+            ->where(fn ($q) => $q->where('status', 'active')->orWhere('status', 'ACTIVE'))
             ->count();
         $inactiveCategories = $totalCategories - $activeCategories;
 
         $totalSubcategories = ProductSubcategory::where('is_deleted', false)->count();
         $activeSubcategories = ProductSubcategory::where('is_deleted', false)
-            ->where(fn($q) => $q->where('status', 'active')->orWhere('status', 'ACTIVE'))
+            ->where(fn ($q) => $q->where('status', 'active')->orWhere('status', 'ACTIVE'))
             ->count();
         $inactiveSubcategories = $totalSubcategories - $activeSubcategories;
 
         $totalBrands = Brand::where('is_deleted', false)->count();
         $activeBrands = Brand::where('is_deleted', false)
-            ->where(fn($q) => $q->where('status', 'active')->orWhere('status', 'ACTIVE'))
+            ->where(fn ($q) => $q->where('status', 'active')->orWhere('status', 'ACTIVE'))
             ->count();
         $inactiveBrands = $totalBrands - $activeBrands;
 
         $totalProducts = CentralProductMasterVerified::where('is_deleted', false)->count();
         $activeProducts = CentralProductMasterVerified::where('is_deleted', false)
-            ->where(fn($q) => $q->where('status', 'active')->orWhere('status', 'ACTIVE'))
+            ->where(fn ($q) => $q->where('status', 'active')->orWhere('status', 'ACTIVE'))
             ->count();
         $inactiveProducts = $totalProducts - $activeProducts;
         $archivedProducts = CentralProductMasterVerified::where('is_deleted', true)->count();
@@ -160,15 +160,15 @@ class SuperAdminMasterDataController extends Controller
     public function uploadImage(Request $request): JsonResponse
     {
         $request->validate([
-            'file' => ['required', 'image', 'mimes:jpeg,png,jpg,webp,svg', 'max:5120'],
+            'file' => ['required', 'image', 'mimes:jpeg,png,jpg,webp', 'max:5120'],
         ]);
 
         $file = $request->file('file');
         $extension = $file->getClientOriginalExtension();
-        $filename = 'master_' . Str::random(20) . '.' . $extension;
+        $filename = 'master_'.Str::random(20).'.'.$extension;
         $path = $file->storeAs('master_data', $filename, 'public');
 
-        $url = asset('storage/' . $path);
+        $url = asset('storage/'.$path);
 
         return ApiResponse::success([
             'url' => $url,
@@ -217,11 +217,11 @@ class SuperAdminMasterDataController extends Controller
         return DB::transaction(function () use ($request) {
             $name = trim($request->input('name'));
             $slug = $request->input('slug') ? Str::slug($request->input('slug')) : Str::slug($name);
-            $id = 'BT-' . strtoupper(str_replace('-', '_', $slug));
+            $id = 'BT-'.strtoupper(str_replace('-', '_', $slug));
 
             // Ensure unique ID
             if (BusinessType::where('id', $id)->exists()) {
-                $id .= '-' . strtoupper(Str::random(4));
+                $id .= '-'.strtoupper(Str::random(4));
             }
 
             $status = strtoupper($request->input('status', 'ACTIVE'));
@@ -396,10 +396,10 @@ class SuperAdminMasterDataController extends Controller
         return DB::transaction(function () use ($request) {
             $name = trim($request->input('name'));
             $slug = $request->input('slug') ? Str::slug($request->input('slug')) : Str::slug($name);
-            $id = 'BST-' . strtoupper(str_replace('-', '_', $slug));
+            $id = 'BST-'.strtoupper(str_replace('-', '_', $slug));
 
             if (BusinessSubType::where('id', $id)->exists()) {
-                $id .= '-' . strtoupper(Str::random(4));
+                $id .= '-'.strtoupper(Str::random(4));
             }
 
             $status = strtoupper($request->input('status', 'ACTIVE'));
@@ -575,10 +575,10 @@ class SuperAdminMasterDataController extends Controller
         return DB::transaction(function () use ($request) {
             $name = trim($request->input('name'));
             $slug = $request->input('slug') ? Str::slug($request->input('slug')) : Str::slug($name);
-            $id = 'SYS_CAT_' . strtoupper(str_replace('-', '_', $slug));
+            $id = 'SYS_CAT_'.strtoupper(str_replace('-', '_', $slug));
 
             if (ProductCategory::where('id', $id)->exists()) {
-                $id .= '_' . strtoupper(Str::random(4));
+                $id .= '_'.strtoupper(Str::random(4));
             }
 
             $status = strtoupper($request->input('status', 'ACTIVE'));
@@ -767,10 +767,10 @@ class SuperAdminMasterDataController extends Controller
             $name = trim($request->input('name'));
             $slug = $request->input('slug') ? Str::slug($request->input('slug')) : Str::slug($name);
             $catId = $request->input('category_id');
-            $id = 'SYS_SUB_' . strtoupper(str_replace('-', '_', $slug));
+            $id = 'SYS_SUB_'.strtoupper(str_replace('-', '_', $slug));
 
             if (ProductSubcategory::where('id', $id)->exists()) {
-                $id .= '_' . strtoupper(Str::random(4));
+                $id .= '_'.strtoupper(Str::random(4));
             }
 
             $status = strtoupper($request->input('status', 'ACTIVE'));
@@ -946,10 +946,10 @@ class SuperAdminMasterDataController extends Controller
         return DB::transaction(function () use ($request) {
             $name = trim($request->input('name'));
             $slug = $request->input('slug') ? Str::slug($request->input('slug')) : Str::slug($name);
-            $id = 'SYS_BRAND_' . strtoupper(str_replace('-', '_', $slug));
+            $id = 'SYS_BRAND_'.strtoupper(str_replace('-', '_', $slug));
 
             if (Brand::where('id', $id)->exists()) {
-                $id .= '_' . strtoupper(Str::random(4));
+                $id .= '_'.strtoupper(Str::random(4));
             }
 
             $status = strtoupper($request->input('status', 'ACTIVE'));
@@ -1147,7 +1147,7 @@ class SuperAdminMasterDataController extends Controller
             'baseUnit',
             'variants.baseUnit',
             'variants.purchaseUnit',
-            'variants.salesUnit'
+            'variants.salesUnit',
         ])->findOrFail($id);
 
         return ApiResponse::success($product, 'Central product details retrieved successfully.');
@@ -1158,9 +1158,9 @@ class SuperAdminMasterDataController extends Controller
         return DB::transaction(function () use ($request) {
             $name = trim($request->input('product_name'));
             $normalizedName = strtolower($name);
-            $id = 'CPM-' . strtoupper(Str::random(16));
+            $id = 'CPM-'.strtoupper(Str::random(16));
             while (CentralProductMasterVerified::where('id', $id)->exists()) {
-                $id = 'CPM-' . strtoupper(Str::random(16));
+                $id = 'CPM-'.strtoupper(Str::random(16));
             }
 
             $brand = Brand::find($request->input('brand_id'));
@@ -1545,10 +1545,10 @@ class SuperAdminMasterDataController extends Controller
             'product_id' => 'nullable|string|exists:central_product_master_verified,id',
             'business_type_id' => 'nullable|string|exists:business_types,id',
             'description' => 'nullable|string|max:255',
-            'status' => 'nullable|in:ACTIVE,INACTIVE'
+            'status' => 'nullable|in:ACTIVE,INACTIVE',
         ]);
 
-        $id = 'UC_' . Str::upper(Str::random(12));
+        $id = 'UC_'.Str::upper(Str::random(12));
         $conversion = UnitConversion::create([
             'id' => $id,
             'from_unit_id' => $validated['from_unit_id'],
@@ -1558,7 +1558,7 @@ class SuperAdminMasterDataController extends Controller
             'product_id' => $validated['product_id'] ?? null,
             'business_type_id' => $validated['business_type_id'] ?? null,
             'description' => $validated['description'] ?? null,
-            'status' => $validated['status'] ?? 'ACTIVE'
+            'status' => $validated['status'] ?? 'ACTIVE',
         ]);
 
         $this->auditService->log(
@@ -1586,7 +1586,7 @@ class SuperAdminMasterDataController extends Controller
             'product_id' => 'nullable|string|exists:central_product_master_verified,id',
             'business_type_id' => 'nullable|string|exists:business_types,id',
             'description' => 'nullable|string|max:255',
-            'status' => 'nullable|in:ACTIVE,INACTIVE'
+            'status' => 'nullable|in:ACTIVE,INACTIVE',
         ]);
 
         $conversion->update($validated);
@@ -1628,18 +1628,18 @@ class SuperAdminMasterDataController extends Controller
             'to_unit_id' => 'required|string|exists:units,id',
             'quantity' => 'required|numeric',
             'product_id' => 'nullable|string',
-            'variant_id' => 'nullable|string'
+            'variant_id' => 'nullable|string',
         ]);
 
         $result = $this->unitConversionService->convert(
             fromUnitId: $validated['from_unit_id'],
             toUnitId: $validated['to_unit_id'],
-            quantity: (float)$validated['quantity'],
+            quantity: (float) $validated['quantity'],
             productId: $validated['product_id'] ?? null,
             variantId: $validated['variant_id'] ?? null
         );
 
-        if (!$result['success']) {
+        if (! $result['success']) {
             return ApiResponse::error($result['error'] ?? 'Conversion failed.', 422);
         }
 
@@ -1683,10 +1683,10 @@ class SuperAdminMasterDataController extends Controller
             'is_required' => 'nullable|boolean',
             'is_variant_defining' => 'nullable|boolean',
             'display_order' => 'nullable|integer',
-            'status' => 'nullable|in:ACTIVE,INACTIVE'
+            'status' => 'nullable|in:ACTIVE,INACTIVE',
         ]);
 
-        $id = 'CST_' . Str::upper(Str::random(12));
+        $id = 'CST_'.Str::upper(Str::random(12));
         $template = CategorySpecificationTemplate::create([
             'id' => $id,
             'category_id' => $validated['category_id'],
@@ -1700,7 +1700,7 @@ class SuperAdminMasterDataController extends Controller
             'is_required' => $validated['is_required'] ?? false,
             'is_variant_defining' => $validated['is_variant_defining'] ?? false,
             'display_order' => $validated['display_order'] ?? 0,
-            'status' => $validated['status'] ?? 'ACTIVE'
+            'status' => $validated['status'] ?? 'ACTIVE',
         ]);
 
         $this->auditService->log(
@@ -1732,7 +1732,7 @@ class SuperAdminMasterDataController extends Controller
             'is_required' => 'nullable|boolean',
             'is_variant_defining' => 'nullable|boolean',
             'display_order' => 'nullable|integer',
-            'status' => 'nullable|in:ACTIVE,INACTIVE'
+            'status' => 'nullable|in:ACTIVE,INACTIVE',
         ]);
 
         if (isset($validated['field_key'])) {
@@ -1808,13 +1808,13 @@ class SuperAdminMasterDataController extends Controller
             'gst_rate' => 'nullable|numeric|min:0|max:100',
             'is_default' => 'nullable|boolean',
             'display_order' => 'nullable|integer',
-            'status' => 'nullable|in:ACTIVE,INACTIVE,ARCHIVED'
+            'status' => 'nullable|in:ACTIVE,INACTIVE,ARCHIVED',
         ]);
 
-        $variantId = 'VAR_' . Str::upper(Str::random(12));
+        $variantId = 'VAR_'.Str::upper(Str::random(12));
 
         $variant = DB::transaction(function () use ($productId, $variantId, $validated, $product, $request) {
-            if (!empty($validated['is_default'])) {
+            if (! empty($validated['is_default'])) {
                 CentralProductVariant::where('central_product_id', $productId)->update(['is_default' => false]);
             }
 
@@ -1838,7 +1838,7 @@ class SuperAdminMasterDataController extends Controller
                 'gst_rate' => $validated['gst_rate'] ?? $product->gst_rate,
                 'is_default' => $validated['is_default'] ?? false,
                 'display_order' => $validated['display_order'] ?? 0,
-                'status' => $validated['status'] ?? 'ACTIVE'
+                'status' => $validated['status'] ?? 'ACTIVE',
             ]);
 
             // Dual-write sync to parent payload->fields->variants
@@ -1846,21 +1846,21 @@ class SuperAdminMasterDataController extends Controller
                 ->where('status', 'ACTIVE')
                 ->orderBy('display_order')
                 ->get()
-                ->map(fn($v) => [
+                ->map(fn ($v) => [
                     'variantId' => $v->id,
                     'variantName' => $v->variant_name,
                     'packSize' => $v->pack_size,
                     'baseUnitId' => $v->base_unit_id,
-                    'conversionFactor' => (float)$v->sales_conversion_factor,
-                    'isDefault' => (bool)$v->is_default,
-                    'attributes' => $v->attribute_values ?? []
+                    'conversionFactor' => (float) $v->sales_conversion_factor,
+                    'isDefault' => (bool) $v->is_default,
+                    'attributes' => $v->attribute_values ?? [],
                 ])->toArray();
 
             $payload = $product->payload ?: ['fields' => []];
             $payload['fields']['variants'] = $allVariants;
-            if (!empty($validated['pack_size'])) {
+            if (! empty($validated['pack_size'])) {
                 $sizes = $product->pack_sizes ?: [];
-                if (!in_array($validated['pack_size'], $sizes)) {
+                if (! in_array($validated['pack_size'], $sizes)) {
                     $sizes[] = $validated['pack_size'];
                     $product->pack_sizes = $sizes;
                     $payload['fields']['packSizes'] = $sizes;
@@ -1908,11 +1908,11 @@ class SuperAdminMasterDataController extends Controller
             'gst_rate' => 'nullable|numeric|min:0|max:100',
             'is_default' => 'nullable|boolean',
             'display_order' => 'nullable|integer',
-            'status' => 'nullable|in:ACTIVE,INACTIVE,ARCHIVED'
+            'status' => 'nullable|in:ACTIVE,INACTIVE,ARCHIVED',
         ]);
 
         $updated = DB::transaction(function () use ($productId, $variant, $validated, $product, $old, $request) {
-            if (!empty($validated['is_default'])) {
+            if (! empty($validated['is_default'])) {
                 CentralProductVariant::where('central_product_id', $productId)
                     ->where('id', '!=', $variant->id)
                     ->update(['is_default' => false]);
@@ -1925,14 +1925,14 @@ class SuperAdminMasterDataController extends Controller
                 ->where('status', 'ACTIVE')
                 ->orderBy('display_order')
                 ->get()
-                ->map(fn($v) => [
+                ->map(fn ($v) => [
                     'variantId' => $v->id,
                     'variantName' => $v->variant_name,
                     'packSize' => $v->pack_size,
                     'baseUnitId' => $v->base_unit_id,
-                    'conversionFactor' => (float)$v->sales_conversion_factor,
-                    'isDefault' => (bool)$v->is_default,
-                    'attributes' => $v->attribute_values ?? []
+                    'conversionFactor' => (float) $v->sales_conversion_factor,
+                    'isDefault' => (bool) $v->is_default,
+                    'attributes' => $v->attribute_values ?? [],
                 ])->toArray();
 
             $payload = $product->payload ?: ['fields' => []];
@@ -1969,14 +1969,14 @@ class SuperAdminMasterDataController extends Controller
                 ->where('status', 'ACTIVE')
                 ->orderBy('display_order')
                 ->get()
-                ->map(fn($v) => [
+                ->map(fn ($v) => [
                     'variantId' => $v->id,
                     'variantName' => $v->variant_name,
                     'packSize' => $v->pack_size,
                     'baseUnitId' => $v->base_unit_id,
-                    'conversionFactor' => (float)$v->sales_conversion_factor,
-                    'isDefault' => (bool)$v->is_default,
-                    'attributes' => $v->attribute_values ?? []
+                    'conversionFactor' => (float) $v->sales_conversion_factor,
+                    'isDefault' => (bool) $v->is_default,
+                    'attributes' => $v->attribute_values ?? [],
                 ])->toArray();
 
             $payload = $product->payload ?: ['fields' => []];

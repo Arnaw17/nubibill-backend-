@@ -27,7 +27,7 @@ class BusinessLogoManagementTest extends TestCase
     {
         parent::setUp();
 
-        Storage::fake('public');
+        Storage::fake('private');
 
         $this->owner = new User;
         $this->owner->forceFill([
@@ -92,6 +92,23 @@ class BusinessLogoManagementTest extends TestCase
                 ]]),
             ],
         ]);
+
+        DB::table('outlets')->insert([
+            'id' => 'OUT-LOGO-A',
+            'document_path' => 'outlets/OUT-LOGO-A',
+            'business_id' => $this->businessA,
+            'outlet_id' => 'OUT-LOGO-A',
+            'status' => 'active',
+            'is_deleted' => 0,
+            'created_at' => now(),
+            'updated_at' => now(),
+            'payload' => json_encode(['fields' => [
+                'outletId' => 'OUT-LOGO-A',
+                'businessId' => $this->businessA,
+                'outletName' => 'Alpha Main Outlet',
+                'isActive' => true,
+            ]]),
+        ]);
     }
 
     private function createPngBytes(int $width, int $height, int $red = 30, int $green = 100, int $blue = 220): string
@@ -126,7 +143,7 @@ class BusinessLogoManagementTest extends TestCase
         $v1 = $uploadResp->json('data.logoVersion');
         $v1Path = $uploadResp->json('data.logoPath');
         $this->assertNotEmpty($v1);
-        Storage::disk('public')->assertExists($v1Path);
+        Storage::disk('private')->assertExists($v1Path);
 
         // Settings and business listing expose updated logo metadata
         $settingsResp = $this->actingAs($this->owner)
@@ -148,13 +165,22 @@ class BusinessLogoManagementTest extends TestCase
         $v2 = $replaceResp->json('data.logoVersion');
         $this->assertNotSame($v1, $v2);
 
-        // Active unversioned endpoint serves v2 bytes
-        $activeStream = $this->get("/api/v1/businesses/{$this->businessA}/logo");
+        // Unauthenticated request is rejected
+        auth()->forgetGuards();
+        $this->getJson("/api/v1/businesses/{$this->businessA}/logo")->assertStatus(401);
+
+        // Cross-business owner is rejected
+        $this->actingAs($this->otherOwner)
+            ->getJson("/api/v1/businesses/{$this->businessA}/logo")
+            ->assertStatus(403);
+
+        // Active unversioned endpoint serves v2 bytes for authorized owner
+        $activeStream = $this->actingAs($this->owner)->get("/api/v1/businesses/{$this->businessA}/logo");
         $activeStream->assertStatus(200);
         $this->assertSame($pngV2, $activeStream->streamedContent());
 
         // Historical versioned endpoint still serves v1 bytes!
-        $v1Stream = $this->get("/api/v1/businesses/{$this->businessA}/logo?v={$v1}");
+        $v1Stream = $this->actingAs($this->owner)->get("/api/v1/businesses/{$this->businessA}/logo?v={$v1}");
         $v1Stream->assertStatus(200);
         $this->assertSame($pngV1, $v1Stream->streamedContent());
 
@@ -165,9 +191,9 @@ class BusinessLogoManagementTest extends TestCase
             ->assertJsonPath('data.logoUrl', null)
             ->assertJsonPath('data.logoVersion', null);
 
-        $this->get("/api/v1/businesses/{$this->businessA}/logo")->assertStatus(404);
-        $this->get("/api/v1/businesses/{$this->businessA}/logo?v={$v1}")->assertStatus(200);
-        $this->get("/api/v1/businesses/{$this->businessA}/logo?v={$v2}")->assertStatus(200);
+        $this->actingAs($this->owner)->get("/api/v1/businesses/{$this->businessA}/logo")->assertStatus(404);
+        $this->actingAs($this->owner)->get("/api/v1/businesses/{$this->businessA}/logo?v={$v1}")->assertStatus(200);
+        $this->actingAs($this->owner)->get("/api/v1/businesses/{$this->businessA}/logo?v={$v2}")->assertStatus(200);
     }
 
     public function test_logo_validation_rejects_invalid_format_dimensions_and_cross_business_access(): void

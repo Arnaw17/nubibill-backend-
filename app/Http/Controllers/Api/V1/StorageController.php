@@ -4,13 +4,97 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Models\User;
+use App\Services\EmployeePermissionService;
+use App\Services\InventoryStockService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 class StorageController extends Controller
 {
+    private function isStaff(?User $user): bool
+    {
+        return $user !== null && strtoupper((string) $user->role) === 'STAFF';
+    }
+
+    private function employeePermissionService(): EmployeePermissionService
+    {
+        return app(EmployeePermissionService::class);
+    }
+
+    /**
+     * Decode storage location payload fields whether stored as plain JSON
+     * or Firestore-typed REST values.
+     *
+     * @return array<string, mixed>
+     */
+    private function extractFields(object $row): array
+    {
+        $payload = json_decode((string) ($row->payload ?? ''), true) ?: [];
+        $fields = $payload['fields'] ?? $payload;
+        if (! is_array($fields)) {
+            return [];
+        }
+
+        foreach ($fields as $value) {
+            if (
+                is_array($value)
+                && array_intersect(array_keys($value), [
+                    'stringValue',
+                    'integerValue',
+                    'doubleValue',
+                    'booleanValue',
+                    'timestampValue',
+                    'arrayValue',
+                    'mapValue',
+                    'nullValue',
+                ]) !== []
+            ) {
+                return SyncController::decodeFields($fields);
+            }
+        }
+
+        return $fields;
+    }
+
+    /**
+     * Strict STAFF visibility check: ACTIVE, non-deleted, OUTLET-scoped locations
+     * belonging strictly to $expectedBusinessId and $assignedOutletIds.
+     *
+     * @param  array<string, mixed>  $fields
+     * @param  list<string>  $assignedOutletIds
+     */
+    private function isStaffAuthorizedLocationRow(
+        User $user,
+        object $row,
+        array $fields,
+        string $expectedBusinessId,
+        array $assignedOutletIds,
+    ): bool {
+        $rowBusinessId = trim((string) ($row->business_id ?? $fields['businessId'] ?? ''));
+        if ($rowBusinessId === '' || $rowBusinessId !== $expectedBusinessId || ! $user->canAccessBusiness($rowBusinessId)) {
+            return false;
+        }
+
+        $isDeleted = (isset($row->is_deleted) && (int) $row->is_deleted === 1)
+            || (($fields['isDeleted'] ?? false) === true);
+        $status = strtoupper(trim((string) ($row->status ?? $fields['status'] ?? 'ACTIVE')));
+        if ($isDeleted || $status !== 'ACTIVE') {
+            return false;
+        }
+
+        $rowOutletId = trim((string) ($row->outlet_id ?? $fields['outletId'] ?? ''));
+        $godownScope = strtoupper(trim((string) ($fields['godownScope'] ?? ($rowOutletId !== '' ? 'OUTLET' : 'CENTRAL'))));
+        if ($rowOutletId === '' || $godownScope !== 'OUTLET') {
+            return false;
+        }
+
+        return in_array($rowOutletId, $assignedOutletIds, true);
+    }
+
     /**
      * List all storage locations (Godowns, Racks, Shelves) with optional filters.
      */
@@ -18,25 +102,51 @@ class StorageController extends Controller
     {
         $businessId = $request->query('business_id') ?? $request->query('businessId') ?? $request->header('X-Business-Id');
         $allOutlets = filter_var($request->query('all_outlets', false), FILTER_VALIDATE_BOOLEAN);
-        $outletId = $allOutlets ? null : ($request->query('outlet_id') ?? $request->query('outletId') ?? $request->header('X-Outlet-Id'));
+        $requestedOutletId = $request->query('outlet_id') ?? $request->query('outletId') ?? $request->header('X-Outlet-Id');
+        $outletId = $allOutlets ? null : $requestedOutletId;
         $type = $request->query('type');
         $parentLocationId = $request->query('parent_location_id') ?? $request->query('parentLocationId');
         $status = strtoupper((string) ($request->query('status') ?? 'ALL'));
 
         $user = $request->user();
+        $isStaff = $this->isStaff($user);
         if (! $businessId) {
             $businessId = $user ? $user->defaultBusinessId() : null;
         }
 
         if (! $businessId || ($user && ! $user->canAccessBusiness($businessId))) {
+            if ($isStaff) {
+                return ApiResponse::error('Unauthorized access to storage locations.', 403, null, 'FORBIDDEN');
+            }
+
             return ApiResponse::success([], 'No active business found or unauthorized.');
+        }
+
+        $assignedOutlets = [];
+        if ($isStaff) {
+            $assignedOutlets = $this->employeePermissionService()->assignedOutletIds($user, (string) $businessId);
+            $requestedOutletStr = $requestedOutletId !== null ? trim((string) $requestedOutletId) : '';
+            if ($requestedOutletStr !== '' && strtoupper($requestedOutletStr) !== 'ALL' && ! in_array($requestedOutletStr, $assignedOutlets, true)) {
+                return ApiResponse::error('Unauthorized access to requested outlet storage locations.', 403, null, 'FORBIDDEN');
+            }
+            if ($assignedOutlets === []) {
+                return ApiResponse::success([], 'Storage locations retrieved successfully.');
+            }
         }
 
         $query = DB::table('storage_locations')
             ->where('business_id', $businessId)
             ->where('is_deleted', 0);
 
-        if ($outletId) {
+        if ($isStaff) {
+            $query->where('status', 'ACTIVE')
+                ->whereNotNull('outlet_id')
+                ->whereIn('outlet_id', $assignedOutlets);
+            $requestedOutletStr = $outletId !== null ? trim((string) $outletId) : '';
+            if ($requestedOutletStr !== '' && strtoupper($requestedOutletStr) !== 'ALL') {
+                $query->where('outlet_id', $requestedOutletStr);
+            }
+        } elseif ($outletId) {
             $query->where(function ($q) use ($outletId) {
                 $q->where('outlet_id', $outletId)
                     ->orWhereNull('outlet_id');
@@ -51,10 +161,13 @@ class StorageController extends Controller
 
         $locations = [];
         foreach ($rows as $row) {
-            $payload = json_decode($row->payload, true) ?: [];
-            $fields = $payload['fields'] ?? $payload;
+            $fields = $this->extractFields($row);
 
-            $itemType = strtoupper($fields['type'] ?? $row->status ?? '');
+            if ($isStaff && ! $this->isStaffAuthorizedLocationRow($user, $row, $fields, (string) $businessId, $assignedOutlets)) {
+                continue;
+            }
+
+            $itemType = strtoupper((string) ($fields['type'] ?? 'GODOWN'));
             if ($type && strtoupper($type) !== $itemType) {
                 continue;
             }
@@ -117,8 +230,13 @@ class StorageController extends Controller
             return ApiResponse::error('Unauthorized access to this storage location.', 403, null, 'FORBIDDEN');
         }
 
-        $payload = json_decode($row->payload, true) ?: [];
-        $fields = $payload['fields'] ?? $payload;
+        $fields = $this->extractFields($row);
+        if ($this->isStaff($user)) {
+            $assignedOutlets = $this->employeePermissionService()->assignedOutletIds($user, (string) $row->business_id);
+            if (! $this->isStaffAuthorizedLocationRow($user, $row, $fields, (string) $row->business_id, $assignedOutlets)) {
+                return ApiResponse::error('Unauthorized access to this storage location.', 403, null, 'FORBIDDEN');
+            }
+        }
 
         $location = [
             'storageLocationId' => (string) $row->id,
@@ -532,6 +650,19 @@ class StorageController extends Controller
             return ApiResponse::error('Unauthorized to access this storage location.', 403, null, 'FORBIDDEN');
         }
 
+        $isStaff = $user && strtoupper((string) $user->role) === 'STAFF';
+        $perms = $isStaff ? new EmployeePermissionService : null;
+        if ($isStaff) {
+            $currentOutlet = $row->outlet_id ?? ($fields['outletId'] ?? null);
+            $currentScope = strtoupper((string) ($fields['godownScope'] ?? ($currentOutlet ? 'OUTLET' : 'CENTRAL')));
+            if (($rowType === 'GODOWN' && $currentScope === 'CENTRAL')
+                || ! is_string($currentOutlet)
+                || $currentOutlet === ''
+                || ! $perms->isWithinAssignedScope($user, (string) $row->business_id, $currentOutlet)) {
+                return ApiResponse::error('Unauthorized to update this storage location.', 403, null, 'FORBIDDEN');
+            }
+        }
+
         $now = now()->toIso8601String();
         $nowDateTime = now();
 
@@ -567,19 +698,36 @@ class StorageController extends Controller
         }
 
         $newOutletId = $row->outlet_id;
-        if ($rowType === 'GODOWN' && isset($validated['godownScope'])) {
-            $newScope = strtoupper((string) $validated['godownScope']);
+        $hasScopeInput = isset($validated['godownScope']);
+        $hasOutletInput = array_key_exists('outletId', $validated) || array_key_exists('outlet_id', $validated);
+        $shouldCascadeReassignment = false;
+        if ($rowType === 'GODOWN' && ($hasScopeInput || $hasOutletInput)) {
+            $assignedOutlet = trim((string) ($validated['outletId'] ?? $validated['outlet_id'] ?? ''));
+            $newScope = $hasScopeInput
+                ? strtoupper((string) $validated['godownScope'])
+                : ($assignedOutlet !== ''
+                    ? 'OUTLET'
+                    : strtoupper((string) ($fields['godownScope'] ?? ($row->outlet_id ? 'OUTLET' : 'CENTRAL'))));
             if ($newScope === 'OUTLET') {
-                $assignedOutlet = trim((string) ($validated['outletId'] ?? $validated['outlet_id'] ?? ''));
                 if ($assignedOutlet === '') {
                     return ApiResponse::error('Select an Outlet for an outlet-scoped Godown.', 422, null, 'VALIDATION_FAILED');
                 }
+                if (! $this->isValidActiveOutletForBusiness($assignedOutlet, (string) $row->business_id)) {
+                    return ApiResponse::error('Selected destination outlet is inactive, deleted, or does not belong to this business.', 422, null, 'VALIDATION_FAILED');
+                }
+                if ($isStaff && ! $perms->isWithinAssignedScope($user, (string) $row->business_id, $assignedOutlet)) {
+                    return ApiResponse::error('Unauthorized destination outlet for employee.', 403, null, 'FORBIDDEN');
+                }
                 $newOutletId = $assignedOutlet;
             } else {
+                if ($isStaff) {
+                    return ApiResponse::error('Employees cannot reassign a Godown to central scope.', 403, null, 'FORBIDDEN');
+                }
                 $newOutletId = null;
             }
             $fields['godownScope'] = $newScope;
             $fields['outletId'] = $newOutletId;
+            $shouldCascadeReassignment = true;
         }
 
         $fields['version'] = ((int) ($fields['version'] ?? 1)) + 1;
@@ -588,12 +736,71 @@ class StorageController extends Controller
 
         $payload['fields'] = $fields;
 
-        DB::table('storage_locations')->where('id', $id)->update([
-            'outlet_id' => $newOutletId,
-            'status' => $fields['status'] ?? $row->status,
-            'updated_at' => $nowDateTime,
-            'payload' => json_encode($payload),
-        ]);
+        DB::transaction(function () use ($id, $row, $rowType, $newOutletId, $fields, $payload, $now, $nowDateTime, $shouldCascadeReassignment): void {
+            DB::table('storage_locations')
+                ->where('id', $id)
+                ->where('business_id', $row->business_id)
+                ->update([
+                    'outlet_id' => $newOutletId,
+                    'status' => $fields['status'] ?? $row->status,
+                    'updated_at' => $nowDateTime,
+                    'payload' => json_encode($payload),
+                ]);
+
+            if ($rowType === 'GODOWN'
+                && $shouldCascadeReassignment
+                && Schema::hasTable('godowns')) {
+                $gRow = DB::table('godowns')
+                    ->where('id', $id)
+                    ->where('business_id', $row->business_id)
+                    ->first();
+                if ($gRow) {
+                    $gPayload = json_decode((string) ($gRow->payload ?? ''), true) ?: [];
+                    $gFields = is_array($gPayload['fields'] ?? null) ? $gPayload['fields'] : [];
+                    $gFields['godownScope'] = $fields['godownScope'] ?? ($newOutletId ? 'OUTLET' : 'CENTRAL');
+                    $gFields['outletId'] = $newOutletId;
+                    $gFields['updatedAt'] = $now;
+                    $gPayload['fields'] = $gFields;
+                    $gUpdate = [
+                        'outlet_id' => $newOutletId,
+                        'updated_at' => $nowDateTime,
+                        'payload' => json_encode($gPayload),
+                    ];
+                    if (Schema::hasColumn('godowns', 'status')) {
+                        $gUpdate['status'] = $fields['status'] ?? $gRow->status;
+                    }
+                    DB::table('godowns')->where('id', $id)->where('business_id', $row->business_id)->update($gUpdate);
+                }
+            }
+
+            if ($rowType === 'GODOWN'
+                && $shouldCascadeReassignment
+                && Schema::hasTable('stock_balances')
+                && Schema::hasColumn('stock_balances', 'location_type')
+                && Schema::hasColumn('stock_balances', 'location_id')) {
+                $sbRows = DB::table('stock_balances')
+                    ->where('business_id', $row->business_id)
+                    ->where('location_type', 'GODOWN')
+                    ->where('location_id', $id)
+                    ->where('is_deleted', 0)
+                    ->get();
+                foreach ($sbRows as $sbRow) {
+                    $sbPayload = json_decode((string) ($sbRow->payload ?? ''), true) ?: [];
+                    $sbFields = is_array($sbPayload['fields'] ?? null) ? $sbPayload['fields'] : [];
+                    $sbFields['outletId'] = $newOutletId;
+                    $sbFields['updatedAt'] = $now;
+                    $sbPayload['fields'] = $sbFields;
+                    DB::table('stock_balances')
+                        ->where('id', $sbRow->id)
+                        ->where('business_id', $row->business_id)
+                        ->update([
+                            'outlet_id' => $newOutletId,
+                            'updated_at' => $nowDateTime,
+                            'payload' => json_encode($sbPayload),
+                        ]);
+                }
+            }
+        });
 
         return ApiResponse::success([
             'storageLocationId' => (string) $row->id,
@@ -679,7 +886,7 @@ class StorageController extends Controller
             return ApiResponse::success([], 'No active business found or unauthorized.');
         }
 
-        $stockSvc = new \App\Services\InventoryStockService;
+        $stockSvc = new InventoryStockService;
         $snapshot = $stockSvc->getConsolidatedStockSnapshot(
             (string) $businessId,
             $locationType === 'OUTLET' && $locationId ? (string) $locationId : null,
@@ -724,7 +931,7 @@ class StorageController extends Controller
             }
         }
 
-        $stockSvc = new \App\Services\InventoryStockService;
+        $stockSvc = new InventoryStockService;
         $snapshot = $locationType === 'RACK'
             ? [
                 'balances' => [],
@@ -739,7 +946,7 @@ class StorageController extends Controller
 
         $productNames = [];
         $productUnits = [];
-        if (\Illuminate\Support\Facades\Schema::hasTable('products')) {
+        if (Schema::hasTable('products')) {
             $pRows = DB::table('products')->where('business_id', (string) $businessId)->where('is_deleted', 0)->get();
             foreach ($pRows as $pRow) {
                 $pp = json_decode((string) ($pRow->payload ?? ''), true) ?: [];
@@ -751,7 +958,7 @@ class StorageController extends Controller
         }
 
         $variantMeta = [];
-        if (\Illuminate\Support\Facades\Schema::hasTable('product_variants')) {
+        if (Schema::hasTable('product_variants')) {
             $vRows = DB::table('product_variants')->where('business_id', (string) $businessId)->where('is_deleted', 0)->get();
             foreach ($vRows as $vRow) {
                 $vp = json_decode((string) ($vRow->payload ?? ''), true) ?: [];
@@ -771,7 +978,7 @@ class StorageController extends Controller
         $inTransitOutCount = 0;
         $inTransitInCount = 0;
 
-        if (\Illuminate\Support\Facades\Schema::hasTable('stock_transfers')) {
+        if (Schema::hasTable('stock_transfers')) {
             $trfRows = DB::table('stock_transfers')
                 ->where('business_id', (string) $businessId)
                 ->where('status', 'IN_TRANSIT')
@@ -805,7 +1012,7 @@ class StorageController extends Controller
 
         $rackQtyByVariant = [];
         $rackItemsByVariant = [];
-        if (\Illuminate\Support\Facades\Schema::hasTable('inventory_batches')) {
+        if (Schema::hasTable('inventory_batches')) {
             $bRows = DB::table('inventory_batches')
                 ->where('business_id', (string) $businessId)
                 ->where('is_deleted', 0)
@@ -845,6 +1052,7 @@ class StorageController extends Controller
                     if ((string) $bRow->updated_at > (string) $rackItemsByVariant[$bVar]['updatedAt']) {
                         $rackItemsByVariant[$bVar]['updatedAt'] = $bRow->updated_at;
                     }
+
                     continue;
                 }
 
@@ -872,7 +1080,7 @@ class StorageController extends Controller
         $totalValuePaise = 0;
 
         if ($locationType === 'RACK') {
-            if (\Illuminate\Support\Facades\Schema::hasTable('stock_balances')) {
+            if (Schema::hasTable('stock_balances')) {
                 $sbRows = DB::table('stock_balances')
                     ->where('business_id', (string) $businessId)
                     ->where('is_deleted', 0)
@@ -1018,7 +1226,7 @@ class StorageController extends Controller
 
         // Build lookup maps for Outlets, Godowns/Racks, Products, Variants
         $outletNames = [];
-        if (\Illuminate\Support\Facades\Schema::hasTable('outlets')) {
+        if (Schema::hasTable('outlets')) {
             foreach (DB::table('outlets')->where('business_id', $businessId)->where('is_deleted', 0)->get() as $o) {
                 $op = json_decode((string) ($o->payload ?? ''), true) ?: [];
                 $of = $op['fields'] ?? [];
@@ -1028,7 +1236,7 @@ class StorageController extends Controller
 
         $storageNames = [];
         $storageTypes = [];
-        if (\Illuminate\Support\Facades\Schema::hasTable('storage_locations')) {
+        if (Schema::hasTable('storage_locations')) {
             foreach (DB::table('storage_locations')->where('business_id', $businessId)->where('is_deleted', 0)->get() as $sl) {
                 $sp = json_decode((string) ($sl->payload ?? ''), true) ?: [];
                 $sf = $sp['fields'] ?? $sp;
@@ -1036,7 +1244,7 @@ class StorageController extends Controller
                 $storageTypes[(string) $sl->id] = strtoupper((string) ($sf['type'] ?? 'GODOWN'));
             }
         }
-        if (\Illuminate\Support\Facades\Schema::hasTable('storage_racks')) {
+        if (Schema::hasTable('storage_racks')) {
             foreach (DB::table('storage_racks')->where('business_id', $businessId)->where('is_deleted', 0)->get() as $rk) {
                 $rp = json_decode((string) ($rk->payload ?? ''), true) ?: [];
                 $rf = $rp['fields'] ?? $rp;
@@ -1046,7 +1254,7 @@ class StorageController extends Controller
 
         $productNames = [];
         $productUnits = [];
-        if (\Illuminate\Support\Facades\Schema::hasTable('products')) {
+        if (Schema::hasTable('products')) {
             foreach (DB::table('products')->where('business_id', $businessId)->where('is_deleted', 0)->get() as $pRow) {
                 $pp = json_decode((string) ($pRow->payload ?? ''), true) ?: [];
                 $pf = $pp['fields'] ?? [];
@@ -1057,7 +1265,7 @@ class StorageController extends Controller
         }
 
         $variantMeta = [];
-        if (\Illuminate\Support\Facades\Schema::hasTable('product_variants')) {
+        if (Schema::hasTable('product_variants')) {
             foreach (DB::table('product_variants')->where('business_id', $businessId)->where('is_deleted', 0)->get() as $vRow) {
                 $vp = json_decode((string) ($vRow->payload ?? ''), true) ?: [];
                 $vf = $vp['fields'] ?? [];
@@ -1071,7 +1279,7 @@ class StorageController extends Controller
         }
 
         $transferMap = [];
-        if (\Illuminate\Support\Facades\Schema::hasTable('stock_transfers')) {
+        if (Schema::hasTable('stock_transfers')) {
             foreach (DB::table('stock_transfers')->where('business_id', $businessId)->where('is_deleted', 0)->get() as $trf) {
                 $tp = json_decode((string) ($trf->payload ?? ''), true) ?: [];
                 $tf = $tp['fields'] ?? [];
@@ -1088,7 +1296,7 @@ class StorageController extends Controller
         }
 
         $purchaseMap = [];
-        if (\Illuminate\Support\Facades\Schema::hasTable('purchase_bills')) {
+        if (Schema::hasTable('purchase_bills')) {
             foreach (DB::table('purchase_bills')->where('business_id', $businessId)->where('is_deleted', 0)->get() as $pb) {
                 $pp = json_decode((string) ($pb->payload ?? ''), true) ?: [];
                 $pf = $pp['fields'] ?? [];
@@ -1100,7 +1308,7 @@ class StorageController extends Controller
         }
 
         $invoiceMap = [];
-        if (\Illuminate\Support\Facades\Schema::hasTable('invoices')) {
+        if (Schema::hasTable('invoices')) {
             foreach (DB::table('invoices')->where('business_id', $businessId)->where('is_deleted', 0)->get() as $inv) {
                 $ip = json_decode((string) ($inv->payload ?? ''), true) ?: [];
                 $ifields = $ip['fields'] ?? [];
@@ -1111,7 +1319,7 @@ class StorageController extends Controller
             }
         }
 
-        if (! \Illuminate\Support\Facades\Schema::hasTable('stock_movements')) {
+        if (! Schema::hasTable('stock_movements')) {
             return ApiResponse::success([
                 'entries' => [],
                 'summary' => [
@@ -1133,7 +1341,7 @@ class StorageController extends Controller
             ->orderBy('created_at', 'asc')
             ->orderBy('id', 'asc');
 
-        if (\Illuminate\Support\Facades\Schema::hasColumn('stock_movements', 'is_deleted')) {
+        if (Schema::hasColumn('stock_movements', 'is_deleted')) {
             $movQuery->where('is_deleted', 0);
         }
 
@@ -1369,7 +1577,7 @@ class StorageController extends Controller
 
         $closingStockUnits = null;
         if ($locationIdFilter !== '' && ($locationTypeFilter === 'GODOWN' || $locationTypeFilter === 'OUTLET')) {
-            $stockSvc = new \App\Services\InventoryStockService;
+            $stockSvc = new InventoryStockService;
             $snap = $stockSvc->getConsolidatedStockSnapshot(
                 $businessId,
                 $locationTypeFilter === 'OUTLET' ? $locationIdFilter : null,
@@ -1390,7 +1598,7 @@ class StorageController extends Controller
                 $closingSum += (float) ($bal['quantityOnHandUnits'] ?? (((int) ($bal['quantityOnHand'] ?? 0)) / 1000.0));
             }
             $closingStockUnits = round($closingSum, 3);
-        } elseif ($locationIdFilter !== '' && $locationTypeFilter === 'RACK' && \Illuminate\Support\Facades\Schema::hasTable('inventory_batches')) {
+        } elseif ($locationIdFilter !== '' && $locationTypeFilter === 'RACK' && Schema::hasTable('inventory_batches')) {
             $closingSum = 0.0;
             $bRows = DB::table('inventory_batches')
                 ->where('business_id', $businessId)
@@ -1435,5 +1643,41 @@ class StorageController extends Controller
                 'closingStockUnits' => $closingStockUnits,
             ],
         ], 'Stock ledger retrieved successfully.');
+    }
+
+    private function isValidActiveOutletForBusiness(string $outletId, string $businessId): bool
+    {
+        if (! Schema::hasTable('outlets')) {
+            return false;
+        }
+
+        $query = DB::table('outlets')->where(function ($q) use ($outletId): void {
+            if (Schema::hasColumn('outlets', 'id')) {
+                $q->where('id', $outletId);
+            }
+            if (Schema::hasColumn('outlets', 'outlet_id')) {
+                $q->orWhere('outlet_id', $outletId);
+            }
+        });
+
+        foreach ($query->get() as $outlet) {
+            $payload = json_decode((string) ($outlet->payload ?? ''), true) ?: [];
+            $fields = is_array($payload['fields'] ?? null) ? $payload['fields'] : $payload;
+            $rawBus = $outlet->business_id ?? ($fields['businessId'] ?? '');
+            $oBus = (string) (is_array($rawBus) ? ($rawBus['stringValue'] ?? '') : $rawBus);
+            if ($oBus !== $businessId) {
+                continue;
+            }
+            $rawDel = $fields['isDeleted'] ?? false;
+            $fieldDeleted = is_array($rawDel) ? (bool) ($rawDel['booleanValue'] ?? false) : (bool) $rawDel;
+            $isDeleted = (isset($outlet->is_deleted) && (int) $outlet->is_deleted === 1) || $fieldDeleted;
+            $rawStatus = $outlet->status ?? ($fields['status'] ?? 'ACTIVE');
+            $status = strtoupper((string) (is_array($rawStatus) ? ($rawStatus['stringValue'] ?? 'ACTIVE') : $rawStatus));
+            if (! $isDeleted && $status !== 'INACTIVE' && $status !== 'DELETED') {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

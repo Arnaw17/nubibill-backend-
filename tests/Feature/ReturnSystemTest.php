@@ -48,6 +48,39 @@ class ReturnSystemTest extends TestCase
 
         $this->token = $this->user->createToken('test-token')->plainTextToken;
 
+        DB::table('businesses')->insert([
+            'id' => $this->businessId,
+            'document_path' => "businesses/{$this->businessId}",
+            'business_id' => $this->businessId,
+            'name' => 'Return Test Store',
+            'status' => 'ACTIVE',
+            'is_deleted' => 0,
+            'created_at' => now(),
+            'updated_at' => now(),
+            'payload' => json_encode(['fields' => [
+                'businessId' => $this->businessId,
+                'ownerUid' => (string) $this->user->id,
+                'businessName' => 'Return Test Store',
+            ]]),
+        ]);
+
+        DB::table('outlets')->insert([
+            'id' => $this->outletId,
+            'document_path' => "outlets/{$this->outletId}",
+            'business_id' => $this->businessId,
+            'outlet_id' => $this->outletId,
+            'status' => 'ACTIVE',
+            'is_deleted' => 0,
+            'created_at' => now(),
+            'updated_at' => now(),
+            'payload' => json_encode(['fields' => [
+                'outletId' => $this->outletId,
+                'businessId' => $this->businessId,
+                'ownerUid' => (string) $this->user->id,
+                'outletName' => 'Main Outlet',
+            ]]),
+        ]);
+
         // Seed default return reasons
         $this->seed(ReturnReasonSeeder::class);
     }
@@ -237,6 +270,24 @@ class ReturnSystemTest extends TestCase
         $billItemId = 'item_test_111';
         $productId = 'prod_book_1';
 
+        // Seed parent invoice row owned by the authorized business (required by Stage 3 bill ownership check)
+        DB::table('invoices')->insert([
+            'id' => $billId,
+            'business_id' => $this->businessId,
+            'outlet_id' => $this->outletId,
+            'status' => 'PAID',
+            'is_deleted' => 0,
+            'created_at' => now(),
+            'updated_at' => now(),
+            'payload' => json_encode([
+                'fields' => [
+                    'invoiceId' => $billId,
+                    'businessId' => $this->businessId,
+                    'outletId' => $this->outletId,
+                ],
+            ]),
+        ]);
+
         // Seed original invoice item with quantity = 3 and returned_qty = 1 (available: 2)
         DB::table('invoice_items')->insert([
             'id' => $billItemId,
@@ -286,6 +337,23 @@ class ReturnSystemTest extends TestCase
         $billId = 'inv_test_part';
         $billItemId = 'item_test_part';
         $productId = 'prod_bag_1';
+
+        DB::table('invoices')->insert([
+            'id' => $billId,
+            'business_id' => $this->businessId,
+            'outlet_id' => $this->outletId,
+            'status' => 'PAID',
+            'is_deleted' => 0,
+            'created_at' => now(),
+            'updated_at' => now(),
+            'payload' => json_encode([
+                'fields' => [
+                    'invoiceId' => $billId,
+                    'businessId' => $this->businessId,
+                    'outletId' => $this->outletId,
+                ],
+            ]),
+        ]);
 
         DB::table('invoice_items')->insert([
             'id' => $billItemId,

@@ -27,7 +27,7 @@ class BusinessSignatureManagementTest extends TestCase
     {
         parent::setUp();
 
-        Storage::fake('public');
+        Storage::fake('private');
 
         $this->owner = new User;
         $this->owner->forceFill([
@@ -91,6 +91,23 @@ class BusinessSignatureManagementTest extends TestCase
                     'businessName' => 'Beta Cement Depot',
                 ]]),
             ],
+        ]);
+
+        DB::table('outlets')->insert([
+            'id' => 'OUT-SIG-A',
+            'document_path' => 'outlets/OUT-SIG-A',
+            'business_id' => $this->businessA,
+            'outlet_id' => 'OUT-SIG-A',
+            'status' => 'active',
+            'is_deleted' => 0,
+            'created_at' => now(),
+            'updated_at' => now(),
+            'payload' => json_encode(['fields' => [
+                'outletId' => 'OUT-SIG-A',
+                'businessId' => $this->businessA,
+                'outletName' => 'Alpha Sig Main Outlet',
+                'isActive' => true,
+            ]]),
         ]);
     }
 
@@ -166,7 +183,14 @@ class BusinessSignatureManagementTest extends TestCase
             ->assertJsonPath('data.signatureEnabled', false)
             ->assertJsonPath('data.signatureUrl', null);
 
-        $histStream = $this->get("/api/v1/businesses/{$this->businessA}/signature?v={$v1}");
+        // Unauthenticated & cross-business signature reads are blocked
+        auth()->forgetGuards();
+        $this->getJson("/api/v1/businesses/{$this->businessA}/signature?v={$v1}")->assertStatus(401);
+        $this->actingAs($this->otherOwner)
+            ->getJson("/api/v1/businesses/{$this->businessA}/signature?v={$v1}")
+            ->assertStatus(403);
+
+        $histStream = $this->actingAs($this->owner)->get("/api/v1/businesses/{$this->businessA}/signature?v={$v1}");
         $histStream->assertStatus(200);
         $this->assertStringContainsString('image/png', (string) $histStream->headers->get('Content-Type'));
     }

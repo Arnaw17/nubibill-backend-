@@ -7,12 +7,14 @@ use App\Http\Responses\ApiResponse;
 use App\Jobs\SendFcmNotificationJob;
 use App\Models\User;
 use App\Services\FcmService;
+use App\Services\MasterDataAuditService;
 use Carbon\Carbon;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
-use Illuminate\Database\Schema\Blueprint;
 
 class SuperUserController extends Controller
 {
@@ -357,6 +359,7 @@ class SuperUserController extends Controller
                 || ($emp['createdByUid'] !== null && in_array($emp['createdByUid'], $matchingUserIds, true))
                 || array_intersect($emp['businessIds'], $matchingBusinessIds) !== []) {
                 $uids[] = (string) $uid;
+
                 continue;
             }
             foreach ($emp['roleIds'] as $roleId) {
@@ -856,6 +859,25 @@ class SuperUserController extends Controller
                 'updated_at' => $now,
             ]);
 
+        if (! empty($session->user_id) && Schema::hasTable('personal_access_tokens')) {
+            DB::table('personal_access_tokens')
+                ->where('tokenable_id', (string) $session->user_id)
+                ->delete();
+        }
+
+        if (Schema::hasTable('audit_logs')) {
+            try {
+                app(MasterDataAuditService::class)->log(
+                    'superuser_sessions',
+                    $sessionId,
+                    'TERMINATE',
+                    null,
+                    ['user_id' => $session->user_id ?? null]
+                );
+            } catch (\Throwable) {
+            }
+        }
+
         return ApiResponse::success([
             'session_id' => $sessionId,
             'status' => 'TERMINATED',
@@ -956,6 +978,7 @@ class SuperUserController extends Controller
             ->get()
             ->map(function ($row) {
                 $payload = json_decode($row->payload ?? '{}', true) ?: [];
+
                 return [
                     'id' => $row->id,
                     'status' => $row->status,
@@ -1065,6 +1088,7 @@ class SuperUserController extends Controller
         $formatted = $complaints->map(function ($c) {
             $c->timeline = $c->timeline ? json_decode($c->timeline, true) : [];
             $c->system_logs = $c->system_logs ? json_decode($c->system_logs, true) : null;
+
             return $c;
         });
 
@@ -1101,7 +1125,7 @@ class SuperUserController extends Controller
                 [
                     'stage' => 'SUBMITTED',
                     'title' => 'Complaint Raised',
-                    'description' => 'Complaint submitted with ticket ' . $complaint->complaint_code,
+                    'description' => 'Complaint submitted with ticket '.$complaint->complaint_code,
                     'timestamp' => $complaint->created_at,
                     'is_completed' => true,
                 ],
@@ -1140,7 +1164,7 @@ class SuperUserController extends Controller
                 if (empty($existingTimeline[$i]['timestamp'])) {
                     $existingTimeline[$i]['timestamp'] = $now->toIso8601String();
                 }
-                if ($i === $targetIndex && !empty($validated['resolution_summary'])) {
+                if ($i === $targetIndex && ! empty($validated['resolution_summary'])) {
                     $existingTimeline[$i]['description'] = $validated['resolution_summary'];
                 }
             } else {
@@ -1214,7 +1238,7 @@ class SuperUserController extends Controller
                 );
             }
         } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::warning('Failed to dispatch complaint status update notification: '.$e->getMessage());
+            Log::warning('Failed to dispatch complaint status update notification: '.$e->getMessage());
         }
 
         return ApiResponse::success($complaint, 'Complaint status updated.');

@@ -83,6 +83,23 @@ class PricingAndCategoryCustomizationTest extends TestCase
             ]);
         }
 
+        DB::table('outlets')->insert([
+            'id' => $this->outletId,
+            'document_path' => "outlets/{$this->outletId}",
+            'business_id' => $this->businessId,
+            'outlet_id' => $this->outletId,
+            'status' => 'ACTIVE',
+            'is_deleted' => 0,
+            'created_at' => now(),
+            'updated_at' => now(),
+            'payload' => json_encode(['fields' => [
+                'outletId' => $this->outletId,
+                'businessId' => $this->businessId,
+                'ownerUid' => $this->owner->id,
+                'outletName' => 'Main PCC Outlet',
+            ]]),
+        ]);
+
         DB::table('suppliers')->insert([
             'id' => 'sup_pcc_1',
             'document_path' => 'suppliers/sup_pcc_1',

@@ -11,6 +11,7 @@ use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -396,8 +397,26 @@ class PurchaseController extends Controller
             'items.*.rack_id' => 'nullable|string|max:100',
         ]);
 
+        $user = $request->user();
+        if (! $user) {
+            return ApiResponse::error('Unauthenticated.', 401);
+        }
+
         $businessId = $validated['business_id'];
+        if (! $user->canAccessBusiness($businessId)) {
+            return ApiResponse::error('Unauthorized access to this business.', 403, null, 'FORBIDDEN');
+        }
+
         $outletId = $validated['outlet_id'];
+        $outletExists = DB::table('outlets')
+            ->where('id', $outletId)
+            ->where('business_id', $businessId)
+            ->where('is_deleted', 0)
+            ->exists();
+        if (! $outletExists) {
+            return ApiResponse::error('Outlet does not belong to this business.', 403, null, 'OUTLET_FORBIDDEN');
+        }
+
         $supplierId = $validated['supplier_id'];
         $supplierInvoiceNumber = $validated['supplier_invoice_number'] ?? '';
         $taxType = $validated['tax_type'] ?? 'INTRA_STATE';
@@ -406,7 +425,7 @@ class PurchaseController extends Controller
         $paidAmount = (int) ($validated['paid_amount'] ?? 0);
         $paymentMethod = $validated['payment_method'] ?? 'CASH';
         $status = strtoupper($validated['status'] ?? 'APPROVED');
-        $userId = $request->user()?->id ?? 'SYSTEM';
+        $userId = (string) $user->id;
 
         $now = now()->toIso8601String();
         $dbNow = now();
@@ -414,10 +433,23 @@ class PurchaseController extends Controller
         $purchaseDate = $validated['purchase_date'] ?? $invoiceDate;
         $dueDate = $validated['due_date'] ?? $purchaseDate;
 
-        // Fetch supplier
-        $supplierRow = DB::table('suppliers')->where('id', $supplierId)->first();
+        // Fetch supplier and verify ownership / business link
+        $supplierRow = DB::table('suppliers')->where('id', $supplierId)->where('is_deleted', 0)->first();
         if (! $supplierRow) {
             return ApiResponse::error('Supplier not found.', 404, 'NOT_FOUND');
+        }
+        $supplierBelongs = ((string) ($supplierRow->business_id ?? '') === (string) $businessId)
+            || DB::table('supplier_businesses')
+                ->where('business_id', $businessId)
+                ->where('is_deleted', 0)
+                ->where(function ($q) use ($supplierId, $businessId) {
+                    $q->where('id', "{$supplierId}_{$businessId}")
+                        ->orWhere('id', 'LIKE', "{$supplierId}_%")
+                        ->orWhereRaw("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.fields.supplierId')) = ?", [$supplierId]);
+                })
+                ->exists();
+        if (! $supplierBelongs) {
+            return ApiResponse::error('Supplier does not belong to this business.', 403, null, 'SUPPLIER_FORBIDDEN');
         }
         $sPayload = json_decode($supplierRow->payload, true) ?: [];
         $supplierName = $sPayload['fields']['name'] ?? 'Supplier';
@@ -440,16 +472,25 @@ class PurchaseController extends Controller
             $vFields = [];
             $pFields = [];
             if (! empty($vIdInput)) {
-                $vRow = DB::table('product_variants')->where('id', $vIdInput)->first();
+                $vRow = DB::table('product_variants')
+                    ->where('id', $vIdInput)
+                    ->where('is_deleted', 0)
+                    ->first();
                 if ($vRow) {
+                    if ((string) ($vRow->business_id ?? '') !== (string) $businessId) {
+                        return ApiResponse::error('Product variant does not belong to this business.', 403, null, 'VARIANT_FORBIDDEN');
+                    }
                     $vp = json_decode($vRow->payload, true) ?: [];
                     $vFields = $vp['fields'] ?? [];
                     $pId = $pId ?: ($vFields['productId'] ?? '');
                 }
             }
             if (! empty($pId)) {
-                $pRow = DB::table('products')->where('id', $pId)->first();
+                $pRow = DB::table('products')->where('id', $pId)->where('is_deleted', 0)->first();
                 if ($pRow) {
+                    if ((string) ($pRow->business_id ?? '') !== (string) $businessId) {
+                        return ApiResponse::error('Product does not belong to this business.', 403, null, 'PRODUCT_FORBIDDEN');
+                    }
                     $pp = json_decode($pRow->payload, true) ?: [];
                     $pFields = $pp['fields'] ?? [];
                 }
@@ -1310,7 +1351,7 @@ class PurchaseController extends Controller
                 (string) $businessId
             );
         } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::warning('Failed to dispatch purchase notification: '.$e->getMessage());
+            Log::warning('Failed to dispatch purchase notification: '.$e->getMessage());
         }
 
         return ApiResponse::success([
@@ -1834,7 +1875,7 @@ class PurchaseController extends Controller
                 $pBusinessId
             );
         } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::warning('Failed to dispatch purchase notification: '.$e->getMessage());
+            Log::warning('Failed to dispatch purchase notification: '.$e->getMessage());
         }
 
         return ApiResponse::success([

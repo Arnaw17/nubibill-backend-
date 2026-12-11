@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Models\MigrationBatch;
 use App\Models\User;
+use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -15,8 +16,11 @@ class HistoricalDataManagementTest extends TestCase
     use RefreshDatabase;
 
     protected User $user;
+
     protected string $businessId;
+
     protected string $outletId;
+
     protected array $headers;
 
     protected function setUp(): void
@@ -26,7 +30,7 @@ class HistoricalDataManagementTest extends TestCase
         $this->businessId = 'BUS_HIST_TEST_01';
         $this->outletId = 'OUT_HIST_TEST_01';
 
-        $this->user = new User();
+        $this->user = new User;
         $this->user->forceFill([
             'id' => (string) Str::uuid(),
             'name' => 'Store Owner',
@@ -45,6 +49,39 @@ class HistoricalDataManagementTest extends TestCase
             'X-Business-Id' => $this->businessId,
             'X-Outlet-Id' => $this->outletId,
         ];
+
+        DB::table('businesses')->insert([
+            'id' => $this->businessId,
+            'document_path' => "businesses/{$this->businessId}",
+            'business_id' => $this->businessId,
+            'name' => 'Historical Test Business',
+            'status' => 'ACTIVE',
+            'is_deleted' => 0,
+            'payload' => json_encode(['fields' => [
+                'businessId' => $this->businessId,
+                'ownerUid' => (string) $this->user->id,
+                'businessName' => 'Historical Test Business',
+            ]]),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        DB::table('outlets')->insert([
+            'id' => $this->outletId,
+            'document_path' => "outlets/{$this->outletId}",
+            'business_id' => $this->businessId,
+            'outlet_id' => $this->outletId,
+            'status' => 'ACTIVE',
+            'is_deleted' => 0,
+            'payload' => json_encode(['fields' => [
+                'outletId' => $this->outletId,
+                'businessId' => $this->businessId,
+                'ownerUid' => (string) $this->user->id,
+                'outletName' => 'Historical Main Outlet',
+            ]]),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
 
         // Seed supplier and customer for testing
         DB::table('suppliers')->insert([
@@ -108,7 +145,9 @@ class HistoricalDataManagementTest extends TestCase
         ];
 
         $res = $this->actingAs($this->user)->postJson('/api/v1/purchases', $payload, $this->headers);
-        if (!in_array($res->status(), [200, 201])) { $this->fail('API Error in test_01: ' . json_encode($res->json())); }
+        if (! in_array($res->status(), [200, 201])) {
+            $this->fail('API Error in test_01: '.json_encode($res->json()));
+        }
         $this->assertContains($res->status(), [200, 201]);
 
         // Verify purchase_bills is_historical is 0 / new
@@ -162,7 +201,9 @@ class HistoricalDataManagementTest extends TestCase
         ];
 
         $res = $this->actingAs($this->user)->postJson('/api/v1/historical/purchases', $payload, $this->headers);
-        if ($res->status() !== 200) { $this->fail('API Error: ' . json_encode($res->json())); }
+        if ($res->status() !== 200) {
+            $this->fail('API Error: '.json_encode($res->json()));
+        }
         $res->assertStatus(200);
         $data = $res->json('data');
         $this->assertEquals('HIST-SUP-FULL-100', $data['supplierInvoiceNumber']);
@@ -517,7 +558,7 @@ class HistoricalDataManagementTest extends TestCase
     {
         // Create Company B and User B
         $bizB = 'BUS_COMPANY_B';
-        $userB = new User();
+        $userB = new User;
         $userB->forceFill([
             'id' => (string) Str::uuid(),
             'name' => 'Owner Company B',
@@ -812,9 +853,9 @@ class HistoricalDataManagementTest extends TestCase
      */
     public function test_15_old_bills_reject_today_and_future_dates(): void
     {
-        $todayStr = \Carbon\Carbon::today()->toDateString();
-        $tomorrowStr = \Carbon\Carbon::tomorrow()->toDateString();
-        $yesterdayStr = \Carbon\Carbon::yesterday()->toDateString();
+        $todayStr = Carbon::today()->toDateString();
+        $tomorrowStr = Carbon::tomorrow()->toDateString();
+        $yesterdayStr = Carbon::yesterday()->toDateString();
 
         // 1. Old Purchase with today's date -> rejected
         $purTodayRes = $this->actingAs($this->user)->postJson('/api/v1/historical/purchases', [

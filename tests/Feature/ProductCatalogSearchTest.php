@@ -2,17 +2,56 @@
 
 namespace Tests\Feature;
 
+use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 use Tests\TestCase;
 
 class ProductCatalogSearchTest extends TestCase
 {
     use RefreshDatabase;
 
+    private User $owner;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->owner = new User;
+        $this->owner->forceFill([
+            'id' => 'usr_catalog_search_1',
+            'name' => 'Catalog Search Owner',
+            'email' => 'catalog-search@example.test',
+            'phone' => '9876540001',
+            'password' => Hash::make('Secret123!'),
+            'role' => 'ADMIN',
+            'status' => 'ACTIVE',
+            'business_id' => 'business-search-test',
+            'email_verified_at' => now(),
+            'activated_at' => now(),
+        ]);
+        $this->owner->save();
+
+        DB::table('businesses')->insert([
+            'id' => 'business-search-test',
+            'document_path' => 'businesses/business-search-test',
+            'business_id' => 'business-search-test',
+            'name' => 'Catalog Search Business',
+            'status' => 'ACTIVE',
+            'is_deleted' => 0,
+            'payload' => json_encode(['fields' => [
+                'businessId' => 'business-search-test',
+                'ownerUid' => $this->owner->id,
+                'businessName' => 'Catalog Search Business',
+            ]]),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+    }
+
     public function test_search_returns_global_catalog_rows_by_scalar_columns_and_master_id(): void
     {
-        $this->withoutMiddleware();
         $this->insertProduct([
             'id' => 41001,
             'master_product_id' => 'catalog-item-41001',
@@ -22,7 +61,8 @@ class ProductCatalogSearchTest extends TestCase
         ]);
 
         foreach (['Catalog Search Widget', 'Northwind Brand', 'Workshop Supplies', 'catalog-item-41001'] as $search) {
-            $this->getJson('/api/v1/products?business_id=business-search-test&search='.urlencode($search))
+            $this->actingAs($this->owner)
+                ->getJson('/api/v1/products?business_id=business-search-test&search='.urlencode($search))
                 ->assertOk()
                 ->assertJsonCount(1, 'data')
                 ->assertJsonPath('data.0.masterProductId', 'catalog-item-41001')
@@ -34,7 +74,6 @@ class ProductCatalogSearchTest extends TestCase
 
     public function test_search_keeps_legacy_payload_products_and_business_scope(): void
     {
-        $this->withoutMiddleware();
         $this->insertProduct([
             'id' => 41002,
             'business_id' => 'business-search-test',
@@ -53,7 +92,8 @@ class ProductCatalogSearchTest extends TestCase
             ]]),
         ]);
 
-        $this->getJson('/api/v1/products?business_id=business-search-test&search=Legacy%20Search%20Widget')
+        $this->actingAs($this->owner)
+            ->getJson('/api/v1/products?business_id=business-search-test&search=Legacy%20Search%20Widget')
             ->assertOk()
             ->assertJsonCount(1, 'data')
             ->assertJsonPath('data.0.productId', 'legacy-widget');

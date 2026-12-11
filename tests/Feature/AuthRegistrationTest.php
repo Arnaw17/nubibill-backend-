@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\EmailOtp;
+use App\Models\TermsAndCondition;
 use App\Models\User;
 use App\Models\UserDocument;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -61,6 +62,14 @@ class AuthRegistrationTest extends TestCase
 
     public function test_register_ignores_status_payload_and_creates_inactive_user(): void
     {
+        TermsAndCondition::create([
+            'version' => '1.0',
+            'title' => 'NubiBilling Terms v1.0',
+            'content' => '<p>Standard terms and conditions.</p>',
+            'status' => TermsAndCondition::STATUS_PUBLISHED,
+            'published_at' => now(),
+        ]);
+
         $aadhaar = UploadedFile::fake()->create('aadhaar.pdf', 500, 'application/pdf');
         $pan = UploadedFile::fake()->image('pan.jpg');
 
@@ -73,6 +82,8 @@ class AuthRegistrationTest extends TestCase
             'password_confirmation' => 'Secret123!',
             'status' => 'ACTIVE', // Should be ignored
             'role' => 'ADMIN',    // Should be ignored
+            'terms_accepted' => true,
+            'terms_version' => '1.0',
             'aadhaar_file' => $aadhaar,
             'pan_file' => $pan,
         ]);
@@ -90,6 +101,8 @@ class AuthRegistrationTest extends TestCase
         $this->assertEquals('INACTIVE', $user->status);
         $this->assertEquals('USER', $user->role);
         $this->assertNull($user->email_verified_at);
+        $this->assertSame('1.0', $user->accepted_terms_version);
+        $this->assertNotNull($user->terms_accepted_at);
 
         // Verify documents are saved as PENDING
         $this->assertDatabaseHas('user_documents', [

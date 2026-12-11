@@ -10,6 +10,13 @@ use Illuminate\Support\Facades\Schema;
 
 class UserDataScopeResolver
 {
+    public const NEVER_EXPORT_TABLES = [
+        'personal_access_tokens',
+        'password_reset_tokens',
+        'email_otps',
+        'sessions',
+    ];
+
     public const SYSTEM_TABLES = [
         'migrations',
         'cache',
@@ -53,6 +60,7 @@ class UserDataScopeResolver
 
     public const REDACTED_COLUMNS = [
         'users' => ['password', 'remember_token'],
+        'user_documents' => ['number_encrypted'],
     ];
 
     /**
@@ -170,7 +178,7 @@ class UserDataScopeResolver
 
         foreach ($rawTables as $tableInfo) {
             $name = is_array($tableInfo) ? (string) ($tableInfo['name'] ?? '') : (string) ($tableInfo->name ?? '');
-            if ($name === '' || str_starts_with($name, 'sqlite_')) {
+            if ($name === '' || str_starts_with($name, 'sqlite_') || in_array($name, self::NEVER_EXPORT_TABLES, true)) {
                 continue;
             }
 

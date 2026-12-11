@@ -58,7 +58,8 @@ class InvoiceCreationService
         string $taxMode = 'GST',
         string $taxStructure = 'INTRA_STATE',
         int $billDiscountPaise = 0,
-        float $billDiscountPercent = 0.0
+        float $billDiscountPercent = 0.0,
+        ?string $outletId = null
     ): array {
         if ($billDiscountPaise > 0 || $billDiscountPercent > 0) {
             $totalGrossForDistribution = 0;
@@ -118,10 +119,18 @@ class InvoiceCreationService
 
             if ($cleanVId !== '' && ! $parsedVar['isUnifiedPrefix']) {
                 $vRow = DB::table('product_variants')
-                    ->where('id', $cleanVId)
-                    ->orWhere('payload->fields->variantId', $cleanVId)
+                    ->where(function ($q) use ($cleanVId) {
+                        $q->where('id', $cleanVId)
+                            ->orWhere('payload->fields->variantId', $cleanVId);
+                    })
+                    ->where('is_deleted', 0)
                     ->first();
                 if ($vRow) {
+                    if ((string) ($vRow->business_id ?? '') !== (string) $businessId) {
+                        throw ValidationException::withMessages([
+                            'lines' => ['Referenced product variant does not belong to the authorized business.'],
+                        ]);
+                    }
                     $vp = json_decode($vRow->payload ?? '{}', true) ?: [];
                     $vFields = $vp['fields'] ?? [];
                 }
@@ -136,8 +145,13 @@ class InvoiceCreationService
 
             $pId = null;
             foreach ($candidateProductIds as $candPid) {
-                $pRow = DB::table('products')->where('id', $candPid)->first();
+                $pRow = DB::table('products')->where('id', $candPid)->where('is_deleted', 0)->first();
                 if ($pRow) {
+                    if ((string) ($pRow->business_id ?? '') !== (string) $businessId) {
+                        throw ValidationException::withMessages([
+                            'lines' => ['Referenced product does not belong to the authorized business.'],
+                        ]);
+                    }
                     $pp = json_decode($pRow->payload ?? '{}', true) ?: [];
                     $pFields = $pp['fields'] ?? [];
                     $pId = (string) $pRow->id;
@@ -573,7 +587,8 @@ class InvoiceCreationService
             $taxMode,
             $taxStructure,
             (int) ($params['bill_discount_paise'] ?? $params['discount_paise'] ?? 0),
-            (float) ($params['bill_discount_percent'] ?? $params['discount_percent'] ?? 0.0)
+            (float) ($params['bill_discount_percent'] ?? $params['discount_percent'] ?? 0.0),
+            $outletId
         );
 
         $calculatedLines = $calc['lines'];
@@ -909,6 +924,7 @@ class InvoiceCreationService
                             $invoiceId,
                             $userId
                         );
+
                         continue;
                     }
                 }
@@ -1018,7 +1034,7 @@ class InvoiceCreationService
                     // Batch allocation & FIFO costing policy (Rule 10)
                     $costingPolicy = 'FIFO';
                     $businessRow = DB::table('businesses')->where('id', $businessId)->first();
-                    if ($businessRow && !empty($businessRow->costing_policy)) {
+                    if ($businessRow && ! empty($businessRow->costing_policy)) {
                         $costingPolicy = $businessRow->costing_policy;
                     }
 
@@ -1040,7 +1056,7 @@ class InvoiceCreationService
                         ]);
                     }
 
-                    if (!empty($allocRes['allocations'])) {
+                    if (! empty($allocRes['allocations'])) {
                         $stockSvc->deductBatches($allocRes['allocations']);
                     }
 
@@ -1103,7 +1119,7 @@ class InvoiceCreationService
                     $stockSvc->consolidateExtraBalanceRows($stockRow, $target['allRows'], $nowStr, $dbNow);
 
                     $movementId = 'STM-'.strtoupper(Str::random(24));
-                    $primaryBatchId = !empty($allocRes['allocations']) ? $allocRes['allocations'][0]['batch_id'] : null;
+                    $primaryBatchId = ! empty($allocRes['allocations']) ? $allocRes['allocations'][0]['batch_id'] : null;
                     $movInsert = [
                         'id' => $movementId,
                         'document_path' => "stock_movements/{$movementId}",
