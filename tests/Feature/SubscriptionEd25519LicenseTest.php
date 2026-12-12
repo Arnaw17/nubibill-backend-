@@ -327,7 +327,25 @@ class SubscriptionEd25519LicenseTest extends TestCase
         $customToken = $this->licenses->issueForBusiness('biz-ttl', 'OWNER', 'owner-1', null, $t0->addMinutes(1));
         $decoded = $this->canonicalizer->decodeAndValidate($customToken->signed_payload);
         $this->assertSame(14400, $decoded['offline_verification_ttl_seconds']);
+        // A configuration maximum above 72 hours cannot bypass the absolute cap.
+        config([
+            'subscription.offline_verification_ttl_max_seconds' => 2592000,
+            'subscription.offline_verification_ttl_seconds' => 259201,
+        ]);
 
+        try {
+            $this->licenses->issueForBusiness(
+                'biz-ttl',
+                'OWNER',
+                'owner-1',
+                null,
+                $t0->addMinutes(2)
+            );
+
+            $this->fail('Expected INVALID_OFFLINE_TTL_CONFIG for TTL above 72 hours.');
+        } catch (SubscriptionException $e) {
+            $this->assertSame('INVALID_OFFLINE_TTL_CONFIG', $e->errorCode);
+        }
         // Invalid TTL values fail safely
         foreach ([0, -100, 'not-an-int', 99999999, true] as $badTtl) {
             config(['subscription.offline_verification_ttl_seconds' => $badTtl]);
@@ -561,14 +579,43 @@ class SubscriptionEd25519LicenseTest extends TestCase
 
             return $this->verifier->verify($bytes, $sig, $t0->addMinute());
         };
+        // 0. A correctly signed payload cannot exceed the 72-hour offline TTL cap.
+$withOversizedTtl = $base;
+$withOversizedTtl['offline_verification_ttl_seconds'] = 259201;
 
-        // 1. Unexpected top-level field
+$oversizedBytes = $this->canonicalizer->encodeCanonical($withOversizedTtl);
+$pair = base64_decode($key['secret_b64'], true);
+$oversizedSignature = $this->keyManager->signCanonicalBytes($oversizedBytes, $pair);
+
+// Temporarily align the test record with the modified signed payload.
+$originalSignedPayload = $token->signed_payload;
+$originalPayloadSha256 = $token->payload_sha256;
+
+$token->forceFill([
+    'signed_payload' => $oversizedBytes,
+    'payload_sha256' => $this->canonicalizer->hashCanonical($oversizedBytes),
+])->save();
+
+$resOversizedTtl = $this->verifier->verify(
+    $oversizedBytes,
+    $oversizedSignature,
+    $t0->addMinute()
+);
+
+// Restore the original test record before the remaining assertions.
+$token->forceFill([
+    'signed_payload' => $originalSignedPayload,
+    'payload_sha256' => $originalPayloadSha256,
+])->save();
+
+$this->assertFalse($resOversizedTtl['valid']);
+$this->assertSame('INVALID_OFFLINE_TTL', $resOversizedTtl['error_code']);
+                // 1. Unexpected top-level field
         $withExtraTop = $base;
         $withExtraTop['admin_override'] = true;
         $resTop = $signAndVerify($withExtraTop);
         $this->assertFalse($resTop['valid']);
         $this->assertSame('UNEXPECTED_PAYLOAD_FIELD', $resTop['error_code']);
-
         // 2. Unexpected nested limit field
         $withExtraLimit = $base;
         $withExtraLimit['limits']['max_outlets']['extra'] = 'evil';

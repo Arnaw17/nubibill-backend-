@@ -30,7 +30,6 @@ class SubscriptionLicenseService
     {
         $raw = config('subscription.offline_verification_ttl_seconds', 259200);
         $min = (int) config('subscription.offline_verification_ttl_min_seconds', 60);
-        $max = (int) config('subscription.offline_verification_ttl_max_seconds', 2592000);
 
         if (is_bool($raw) || is_array($raw) || is_float($raw)) {
             throw new SubscriptionException(
@@ -59,9 +58,9 @@ class SubscriptionLicenseService
             );
         }
 
-        if ($ttl < $min || $ttl > $max) {
+        if ($ttl < $min || $ttl > 259200) {
             throw new SubscriptionException(
-                "Configured offline verification TTL ({$ttl}s) is outside the allowed range [{$min}s, {$max}s].",
+                "Configured offline verification TTL ({$ttl}s) is outside the allowed range [{$min}s, 259200s].",
                 'INVALID_OFFLINE_TTL_CONFIG',
                 500
             );

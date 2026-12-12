@@ -314,6 +314,14 @@ class SubscriptionLicenseVerifier
             );
         }
 
+        if ($decoded['offline_verification_ttl_seconds'] > 259200) {
+            throw new SubscriptionException(
+                'License offline verification TTL must not exceed 259200 seconds (72 hours).',
+                'INVALID_OFFLINE_TTL',
+                422
+            );
+        }
+
         if ($enforceOfflineWindow) {
             $offlineDeadline = min(
                 $decoded['expires_at'],

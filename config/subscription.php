@@ -14,7 +14,7 @@ return [
 
     'offline_verification_ttl_min_seconds' => 60,
 
-    'offline_verification_ttl_max_seconds' => 2592000,
+    'offline_verification_ttl_max_seconds' => 259200,
 
     /*
     |--------------------------------------------------------------------------
