@@ -29,6 +29,7 @@ use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Laravel\Sanctum\Sanctum;
+use paytm\paytmchecksum\PaytmChecksum;
 use Tests\TestCase;
 
 class SubscriptionGatewayAndWebhookTest extends TestCase
@@ -2232,6 +2233,12 @@ class SubscriptionGatewayAndWebhookTest extends TestCase
         string $orderId,
         string $businessId = 'BIZ-GW'
     ): array {
+        config([
+            'subscription.gateways.paytm.website' => 'WEBSTAGING',
+            'subscription.gateways.paytm.callback_url' => 'https://example.test/api/v1/webhooks/payments/paytm',
+            'subscription.gateways.paytm.sandbox_verified' => true,
+        ]);
+
         app()->instance('subscription.gateway.PAYTM', new class($orderId) extends PaytmGatewayAdapter
         {
             public function __construct(private string $orderId) {}
@@ -2541,21 +2548,26 @@ class SubscriptionGatewayAndWebhookTest extends TestCase
     {
         // Pending via headerless Paytm payload fallback (reordered keys -> identical canonical sha256)
         $ptmCtx = $this->initiatePaytmCheckout('idem-wh-ptm-pend', 'ORDER_PTM_PEND_1');
-        $pendPayload1 = [
-            'body' => [
-                'orderId' => $ptmCtx['order_id'],
-                'txnId' => 'PTM_TXN_PEND_1',
-                'resultInfo' => ['resultStatus' => 'PENDING', 'resultCode' => '400', 'resultMsg' => 'Pending'],
-                'merchantUniqueReference' => $ptmCtx['payment_id'],
-            ],
+        $pendBaseParams = [
+            'MID' => 'PTM_MID_1',
+            'ORDERID' => $ptmCtx['order_id'],
+            'TXNID' => 'PTM_TXN_PEND_1',
+            'STATUS' => 'PENDING',
+            'RESPCODE' => '400',
+            'RESPMSG' => 'Pending',
+            'MERC_UNQ_REF' => $ptmCtx['payment_id'],
         ];
+        $pendChecksum = PaytmChecksum::generateSignature($pendBaseParams, 'PTM_KEY_1');
+        $pendPayload1 = array_merge($pendBaseParams, ['CHECKSUMHASH' => $pendChecksum]);
         $pendPayload2 = [
-            'body' => [
-                'merchantUniqueReference' => $ptmCtx['payment_id'],
-                'resultInfo' => ['resultMsg' => 'Pending', 'resultStatus' => 'PENDING', 'resultCode' => '400'],
-                'txnId' => 'PTM_TXN_PEND_1',
-                'orderId' => $ptmCtx['order_id'],
-            ],
+            'CHECKSUMHASH' => $pendChecksum,
+            'MERC_UNQ_REF' => $ptmCtx['payment_id'],
+            'RESPMSG' => 'Pending',
+            'RESPCODE' => '400',
+            'STATUS' => 'PENDING',
+            'TXNID' => 'PTM_TXN_PEND_1',
+            'ORDERID' => $ptmCtx['order_id'],
+            'MID' => 'PTM_MID_1',
         ];
 
         $this->postSignedPaytmWebhook($pendPayload1)->assertStatus(200)->assertJsonPath('data.idempotent_replay', false);
@@ -2752,13 +2764,14 @@ class SubscriptionGatewayAndWebhookTest extends TestCase
         // Undocumented headers or payload envelope fields such as head.requestId must NOT be treated as provider event identity
         $withRequestId = $adapter->parseWebhookPayload([
             'head' => ['requestId' => 'req_merchant_123', 'eventId' => 'ptm_evt_unverified'],
-            'body' => ['orderId' => 'ORD_1', 'txnId' => 'TXN_1', 'resultInfo' => ['resultStatus' => 'TXN_SUCCESS']],
+            'body' => ['mid' => 'PTM_MID_1', 'orderId' => 'ORD_1', 'txnId' => 'TXN_1', 'resultInfo' => ['resultStatus' => 'TXN_SUCCESS']],
         ], ['x-paytm-event-id' => 'custom_hdr_1']);
         $this->assertNull($withRequestId->gatewayEventId);
         $this->assertNull($withRequestId->eventIdSource);
 
         // Standard Paytm S2S callback returns null so orchestrator computes full-payload SHA-256 fallback
         $standardCallback = $adapter->parseWebhookPayload([
+            'MID' => 'PTM_MID_1',
             'ORDERID' => 'ORD_1',
             'TXNID' => 'TXN_1',
             'STATUS' => 'TXN_SUCCESS',

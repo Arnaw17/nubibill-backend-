@@ -311,9 +311,9 @@ class SubscriptionGatewayOrchestrator
             );
         }
 
-        $payload = json_decode($rawBody, true);
+        $payload = $this->decodeWebhookPayload($adapter, $rawBody, $headers);
         if (! is_array($payload)) {
-            throw new SubscriptionException('Webhook payload must be valid JSON.', 'INVALID_WEBHOOK_PAYLOAD', 400);
+            throw new SubscriptionException('Webhook payload must be a valid supported format.', 'INVALID_WEBHOOK_PAYLOAD', 400);
         }
 
         $payloadSha256 = $this->canonicalWebhookPayloadSha256($payload);
@@ -755,6 +755,21 @@ class SubscriptionGatewayOrchestrator
     }
 
     /**
+     * @param  array<string, string|array<int, string>|null>  $headers
+     * @return array<string, mixed>|null
+     */
+    private function decodeWebhookPayload(PaymentGatewayInterface $adapter, string $rawBody, array $headers): ?array
+    {
+        if (method_exists($adapter, 'decodeWebhookPayload')) {
+            return $adapter->decodeWebhookPayload($rawBody, $headers);
+        }
+
+        $decoded = json_decode($rawBody, true);
+
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    /**
      * @param  array<string, mixed>  $payload
      */
     private function canonicalWebhookPayloadSha256(array $payload): string
@@ -787,6 +802,18 @@ class SubscriptionGatewayOrchestrator
         SubscriptionPayment $payment,
         GatewayWebhookEvent $event,
     ): void {
+        if ($this->registry->adapterFor($event->provider) instanceof PaytmGatewayAdapter) {
+            $configuredMid = trim((string) config('subscription.gateways.paytm.merchant_id', ''));
+            $reportedMid = trim((string) ($event->merchantId ?? ''));
+            if ($configuredMid === '' || $reportedMid === '' || ! hash_equals($configuredMid, $reportedMid)) {
+                throw new SubscriptionException(
+                    'Paytm webhook merchant ID (MID) is missing or does not match configured merchant.',
+                    'WEBHOOK_MERCHANT_MISMATCH',
+                    403
+                );
+            }
+        }
+
         if ($event->paymentId !== null && $event->paymentId !== '' && (string) $attempt->subscription_payment_id !== $event->paymentId) {
             throw new SubscriptionException(
                 'Webhook payment ownership mismatch.',
@@ -796,6 +823,15 @@ class SubscriptionGatewayOrchestrator
         }
 
         if ($event->status === GatewayWebhookEvent::STATUS_VERIFIED) {
+            if ($this->registry->adapterFor($event->provider) instanceof PaytmGatewayAdapter
+                && ($event->externalTransactionId === null || trim($event->externalTransactionId) === '')) {
+                throw new SubscriptionException(
+                    'Paytm verified webhook must include transaction ID (TXNID).',
+                    'WEBHOOK_TRANSACTION_ID_REQUIRED',
+                    422
+                );
+            }
+
             if ($event->amountPaise === null || (int) $event->amountPaise !== (int) $payment->amount_paise) {
                 throw new SubscriptionException(
                     'Webhook transaction amount is missing or does not match expected payment amount.',

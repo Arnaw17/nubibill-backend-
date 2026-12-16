@@ -21,6 +21,7 @@ class GatewayWebhookEvent
         public readonly ?string $gatewayEventId = null,
         public readonly ?string $eventIdSource = null,
         public readonly ?string $eventType = null,
+        public readonly ?string $merchantId = null,
     ) {}
 
     public const STATUS_VERIFIED = 'VERIFIED';
