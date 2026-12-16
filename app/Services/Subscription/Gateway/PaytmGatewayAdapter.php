@@ -126,7 +126,24 @@ class PaytmGatewayAdapter implements PaymentGatewayInterface
         return hash_equals($expected, $signature);
     }
 
-    public function parseWebhookPayload(array $payload): GatewayWebhookEvent
+    /**
+     * Standard Paytm S2S payment webhooks transmit order/transaction parameters
+     * (`ORDERID`, `TXNID`, `STATUS`, `RESPCODE`, `CHECKSUMHASH`) without an
+     * officially documented webhook delivery/event ID header or payload field
+     * (`head.requestId` belongs to ancillary/tokenization API request envelopes,
+     * not webhook event delivery identity).
+     *
+     * Returning `null` for `gatewayEventId` delegates deduplication to
+     * `SubscriptionGatewayOrchestrator`'s canonical full-payload SHA-256
+     * fallback (`PAYLOAD_SHA256_FALLBACK`). Limitation: byte/key-equivalent
+     * retries deduplicate at the webhook-inbox layer, whereas retries whose
+     * payload fields differ generate distinct fallback hashes and fall through
+     * to payment-level idempotency, conflict, and reference-slot checks.
+     *
+     * @param  array<string, mixed>  $payload
+     * @param  array<string, string|array<int, string>|null>  $headers
+     */
+    public function parseWebhookPayload(array $payload, array $headers = []): GatewayWebhookEvent
     {
         $body = is_array($payload['body'] ?? null) ? $payload['body'] : $payload;
         $rawStatus = strtoupper((string) ($body['status'] ?? $body['STATUS'] ?? ''));
@@ -191,6 +208,9 @@ class PaytmGatewayAdapter implements PaymentGatewayInterface
                 : null,
             failureReason: isset($body['resultMsg']) ? (string) $body['resultMsg'] : (isset($body['RESPMSG']) ? (string) $body['RESPMSG'] : null),
             rawPayload: $payload,
+            gatewayEventId: null,
+            eventIdSource: null,
+            eventType: $rawStatus !== '' ? $rawStatus : $normalizedStatus,
         );
     }
 

@@ -18,6 +18,9 @@ class GatewayWebhookEvent
         public readonly ?string $failureClassification = null,
         public readonly ?string $failureReason = null,
         public readonly array $rawPayload = [],
+        public readonly ?string $gatewayEventId = null,
+        public readonly ?string $eventIdSource = null,
+        public readonly ?string $eventType = null,
     ) {}
 
     public const STATUS_VERIFIED = 'VERIFIED';

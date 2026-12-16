@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Exceptions\SubscriptionException;
 use App\Models\Business;
 use App\Models\BusinessSubscription;
+use App\Models\GatewayWebhookEvent as GatewayWebhookEventRecord;
 use App\Models\PaymentGatewayConfig;
 use App\Models\Plan;
 use App\Models\PlanFeature;
@@ -21,6 +22,8 @@ use App\Services\Subscription\Gateway\PaymentGatewayInterface;
 use App\Services\Subscription\Gateway\PaytmGatewayAdapter;
 use App\Services\Subscription\Gateway\RazorpayGatewayAdapter;
 use App\Services\Subscription\Gateway\SubscriptionGatewayOrchestrator;
+use App\Services\Subscription\SubscriptionPurchaseService;
+use Illuminate\Database\QueryException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Support\Facades\Http;
@@ -88,6 +91,7 @@ class SubscriptionGatewayAndWebhookTest extends TestCase
         (require database_path('migrations/2026_12_10_000005_create_subscription_gateway_tables.php'))->up();
         (require database_path('migrations/2026_12_10_000006_add_lifecycle_state_to_business_license_tokens.php'))->up();
         (require database_path('migrations/2026_12_10_000009_add_reference_slots_to_subscription_payments.php'))->up();
+        (require database_path('migrations/2026_12_16_000012_create_gateway_webhook_events_table.php'))->up();
 
         config([
             'subscription.gateways.paytm.merchant_id' => 'PTM_MID_1',
@@ -771,24 +775,24 @@ class SubscriptionGatewayAndWebhookTest extends TestCase
         ];
     }
 
-    private function postSignedPaytmWebhook(array $payload): \Illuminate\Testing\TestResponse
+    private function postSignedPaytmWebhook(array $payload, array $extraHeaders = []): \Illuminate\Testing\TestResponse
     {
         $raw = json_encode($payload, JSON_THROW_ON_ERROR);
 
-        return $this->call('POST', '/api/v1/webhooks/payments/paytm', [], [], [], [
+        return $this->call('POST', '/api/v1/webhooks/payments/paytm', [], [], [], array_merge([
             'CONTENT_TYPE' => 'application/json',
             'HTTP_X_PAYTM_SIGNATURE' => hash_hmac('sha256', $raw, 'PTM_WH_SEC'),
-        ], $raw);
+        ], $extraHeaders), $raw);
     }
 
-    private function postSignedRazorpayWebhook(array $payload): \Illuminate\Testing\TestResponse
+    private function postSignedRazorpayWebhook(array $payload, array $extraHeaders = []): \Illuminate\Testing\TestResponse
     {
         $raw = json_encode($payload, JSON_THROW_ON_ERROR);
 
-        return $this->call('POST', '/api/v1/webhooks/payments/razorpay', [], [], [], [
+        return $this->call('POST', '/api/v1/webhooks/payments/razorpay', [], [], [], array_merge([
             'CONTENT_TYPE' => 'application/json',
             'HTTP_X_RAZORPAY_SIGNATURE' => hash_hmac('sha256', $raw, 'RZP_WH_SEC'),
-        ], $raw);
+        ], $extraHeaders), $raw);
     }
 
     public function test_superseded_primary_failure_webhook_does_not_fail_payment_and_fallback_capture_succeeds(): void
@@ -2181,5 +2185,587 @@ class SubscriptionGatewayAndWebhookTest extends TestCase
 
         $this->assertSame(1, $primaryCalls);
         $this->assertSame(1, $razorpayCalls);
+    }
+
+    /**
+     * Initiate a real single-attempt Razorpay checkout for webhook idempotency tests.
+     *
+     * @return array{payment_id: string, order_id: string}
+     */
+    private function initiateRazorpayCheckout(
+        string $idempotencyKey,
+        string $orderId,
+        string $businessId = 'BIZ-GW'
+    ): array {
+        PaymentGatewayConfig::query()
+            ->where('provider', PaymentGatewayConfig::PROVIDER_PAYTM)
+            ->update(['is_enabled' => false]);
+
+        $this->freshHttpFake([
+            'https://api.razorpay.com/v1/orders' => Http::response(['id' => $orderId, 'status' => 'created'], 200),
+        ]);
+
+        Sanctum::actingAs($this->owner);
+        $res = $this->postJson('/api/v1/subscriptions/purchases', [
+            'business_id' => $businessId,
+            'plan_id' => $this->plan->id,
+            'idempotency_key' => $idempotencyKey,
+        ])->assertStatus(201);
+
+        PaymentGatewayConfig::query()
+            ->where('provider', PaymentGatewayConfig::PROVIDER_PAYTM)
+            ->update(['is_enabled' => true]);
+
+        return [
+            'payment_id' => (string) $res->json('data.payment.id'),
+            'order_id' => $orderId,
+        ];
+    }
+
+    /**
+     * Initiate a real single-attempt Paytm checkout using real PaytmGatewayAdapter webhook verification & parsing.
+     *
+     * @return array{payment_id: string, order_id: string}
+     */
+    private function initiatePaytmCheckout(
+        string $idempotencyKey,
+        string $orderId,
+        string $businessId = 'BIZ-GW'
+    ): array {
+        app()->instance('subscription.gateway.PAYTM', new class($orderId) extends PaytmGatewayAdapter
+        {
+            public function __construct(private string $orderId) {}
+
+            public function isIntegrationReady(): bool
+            {
+                return true;
+            }
+
+            public function createOrder(
+                SubscriptionPayment $payment,
+                string $gatewayIdempotencyKey,
+                array $context = []
+            ): GatewayOrderResult {
+                return new GatewayOrderResult(
+                    succeeded: true,
+                    externalOrderId: $this->orderId,
+                    checkoutPayload: [
+                        'gateway' => PaymentGatewayConfig::PROVIDER_PAYTM,
+                        'order_id' => $this->orderId,
+                        'txn_token' => 'ptm_tok_'.$this->orderId,
+                        'amount_paise' => (int) $payment->amount_paise,
+                        'currency' => (string) $payment->currency,
+                    ],
+                    rawResponse: ['orderId' => $this->orderId, 'status' => 'created'],
+                );
+            }
+        });
+
+        PaymentGatewayConfig::updateOrCreate(
+            ['provider' => PaymentGatewayConfig::PROVIDER_PAYTM],
+            ['display_name' => 'Paytm', 'is_enabled' => true, 'priority' => 1, 'mode' => 'SANDBOX']
+        );
+
+        Sanctum::actingAs($this->owner);
+        $res = $this->postJson('/api/v1/subscriptions/purchases', [
+            'business_id' => $businessId,
+            'plan_id' => $this->plan->id,
+            'idempotency_key' => $idempotencyKey,
+        ])->assertStatus(201);
+
+        return [
+            'payment_id' => (string) $res->json('data.payment.id'),
+            'order_id' => (string) $res->json('data.checkout.order_id'),
+        ];
+    }
+
+    private function buildRazorpayCapturedPayload(
+        string $paymentId,
+        string $orderId,
+        string $rzpPayId = 'pay_rzp_idem_1',
+        int $amount = 19900
+    ): array {
+        return [
+            'event' => 'payment.captured',
+            'payload' => [
+                'payment' => [
+                    'entity' => [
+                        'id' => $rzpPayId,
+                        'order_id' => $orderId,
+                        'status' => 'captured',
+                        'amount' => $amount,
+                        'currency' => 'INR',
+                        'notes' => ['subscription_payment_id' => $paymentId],
+                    ],
+                ],
+            ],
+        ];
+    }
+
+    public function test_webhook_events_migration_rollback_and_rerun(): void
+    {
+        $migration = require database_path('migrations/2026_12_16_000012_create_gateway_webhook_events_table.php');
+        $migration->down();
+        $this->assertFalse(Schema::hasTable('gateway_webhook_events'));
+
+        $migration->up();
+        $this->assertTrue(Schema::hasTable('gateway_webhook_events'));
+    }
+
+    public function test_same_gateway_event_id_and_payload_delivered_twice_and_replayed_after_activation_is_idempotent(): void
+    {
+        $ctx = $this->initiateRazorpayCheckout('idem-wh-dup-1', 'order_rzp_idem_1');
+        $payload = $this->buildRazorpayCapturedPayload($ctx['payment_id'], $ctx['order_id'], 'pay_rzp_idem_1');
+        $headers = ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_dup_001'];
+
+        $first = $this->postSignedRazorpayWebhook($payload, $headers)
+            ->assertStatus(200)
+            ->assertJsonPath('data.processed', true)
+            ->assertJsonPath('data.idempotent_replay', false)
+            ->assertJsonPath('data.payment_status', SubscriptionPayment::STATUS_VERIFIED);
+
+        $subId = (string) $first->json('data.subscription_id');
+        $this->assertNotEmpty($subId);
+        $this->assertSame(1, BusinessSubscription::where('business_id', 'BIZ-GW')->count());
+
+        // Delivery 2: identical event ID & identical payload
+        $this->postSignedRazorpayWebhook($payload, $headers)
+            ->assertStatus(200)
+            ->assertJsonPath('data.processed', false)
+            ->assertJsonPath('data.idempotent_replay', true)
+            ->assertJsonPath('data.payment_status', SubscriptionPayment::STATUS_VERIFIED)
+            ->assertJsonPath('data.subscription_id', $subId);
+
+        // Delivery 3: replayed again while subscription is ACTIVE with reordered JSON keys
+        $reorderedPayload = [
+            'payload' => $payload['payload'],
+            'event' => $payload['event'],
+        ];
+        $this->postSignedRazorpayWebhook($reorderedPayload, $headers)
+            ->assertStatus(200)
+            ->assertJsonPath('data.processed', false)
+            ->assertJsonPath('data.idempotent_replay', true)
+            ->assertJsonPath('data.subscription_id', $subId);
+
+        $this->assertSame(1, BusinessSubscription::where('business_id', 'BIZ-GW')->count());
+        $inbox = GatewayWebhookEventRecord::query()
+            ->where('gateway_provider', PaymentGatewayConfig::PROVIDER_RAZORPAY)
+            ->where('gateway_event_id', 'evt_rzp_dup_001')
+            ->firstOrFail();
+
+        $this->assertSame(GatewayWebhookEventRecord::STATUS_COMPLETED, $inbox->processing_status);
+        $this->assertSame(GatewayWebhookEventRecord::SOURCE_PROVIDER_HEADER, $inbox->event_id_source);
+        $this->assertSame(3, $inbox->delivery_count);
+    }
+
+    public function test_same_event_id_replayed_after_refund_and_cancellation_returns_200_without_late_capture(): void
+    {
+        // Case A: Refunded payment replay
+        $ctxRefund = $this->initiateRazorpayCheckout('idem-wh-ref-1', 'order_rzp_ref_1');
+        $refundPayload = $this->buildRazorpayCapturedPayload($ctxRefund['payment_id'], $ctxRefund['order_id'], 'pay_rzp_ref_1');
+        $refundHeaders = ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_ref_001'];
+
+        $this->postSignedRazorpayWebhook($refundPayload, $refundHeaders)
+            ->assertStatus(200)
+            ->assertJsonPath('data.payment_status', SubscriptionPayment::STATUS_VERIFIED);
+
+        $refundPayment = SubscriptionPayment::findOrFail($ctxRefund['payment_id']);
+        $refundPayment->status = SubscriptionPayment::STATUS_REFUNDED;
+        $refundPayment->refund_reference = 'rfnd_test_1';
+        $refundPayment->save();
+
+        $this->postSignedRazorpayWebhook($refundPayload, $refundHeaders)
+            ->assertStatus(200)
+            ->assertJsonPath('data.processed', false)
+            ->assertJsonPath('data.idempotent_replay', true)
+            ->assertJsonPath('data.payment_status', SubscriptionPayment::STATUS_REFUNDED);
+
+        $refundAttempt = SubscriptionPaymentAttempt::where('subscription_payment_id', $ctxRefund['payment_id'])->firstOrFail();
+        $this->assertEmpty($refundAttempt->gateway_response_payload['late_captures'] ?? []);
+
+        // Case B: Cancelled payment replay (e.g. a previously processed event replayed after cancellation)
+        $ctxCancel = $this->initiateRazorpayCheckout('idem-wh-can-1', 'order_rzp_can_1');
+        $cancelPayload = $this->buildRazorpayCapturedPayload($ctxCancel['payment_id'], $ctxCancel['order_id'], 'pay_rzp_can_1');
+        $cancelHeaders = ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_can_001'];
+
+        $this->postSignedRazorpayWebhook($cancelPayload, $cancelHeaders)->assertStatus(200);
+
+        $cancelPayment = SubscriptionPayment::findOrFail($ctxCancel['payment_id']);
+        $cancelPayment->status = SubscriptionPayment::STATUS_CANCELLED;
+        $cancelPayment->save();
+
+        $this->postSignedRazorpayWebhook($cancelPayload, $cancelHeaders)
+            ->assertStatus(200)
+            ->assertJsonPath('data.processed', false)
+            ->assertJsonPath('data.idempotent_replay', true)
+            ->assertJsonPath('data.payment_status', SubscriptionPayment::STATUS_CANCELLED);
+
+        $cancelAttempt = SubscriptionPaymentAttempt::where('subscription_payment_id', $ctxCancel['payment_id'])->firstOrFail();
+        $this->assertEmpty($cancelAttempt->gateway_response_payload['late_captures'] ?? []);
+    }
+
+    public function test_same_event_id_with_different_payload_returns_409_and_preserves_conflict_evidence(): void
+    {
+        $ctx = $this->initiateRazorpayCheckout('idem-wh-conflict-1', 'order_rzp_conf_1');
+        $payload = $this->buildRazorpayCapturedPayload($ctx['payment_id'], $ctx['order_id'], 'pay_rzp_conf_1', 19900);
+        $headers = ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_conf_001'];
+
+        $this->postSignedRazorpayWebhook($payload, $headers)
+            ->assertStatus(200)
+            ->assertJsonPath('data.payment_status', SubscriptionPayment::STATUS_VERIFIED);
+
+        $tamperedPayload = $this->buildRazorpayCapturedPayload($ctx['payment_id'], $ctx['order_id'], 'pay_rzp_conf_tampered', 29900);
+
+        $this->postSignedRazorpayWebhook($tamperedPayload, $headers)
+            ->assertStatus(409)
+            ->assertJsonPath('code', 'WEBHOOK_EVENT_PAYLOAD_CONFLICT');
+
+        $inbox = GatewayWebhookEventRecord::query()
+            ->where('gateway_provider', PaymentGatewayConfig::PROVIDER_RAZORPAY)
+            ->where('gateway_event_id', 'evt_rzp_conf_001')
+            ->firstOrFail();
+
+        $this->assertSame(GatewayWebhookEventRecord::STATUS_COMPLETED, $inbox->processing_status);
+        $this->assertSame(2, $inbox->delivery_count);
+        $this->assertCount(1, $inbox->conflict_payload ?? []);
+        $this->assertNotEmpty($inbox->conflict_payload[0]['incoming_payload_sha256'] ?? null);
+
+        $audit = SubscriptionAuditLog::query()
+            ->where('event_type', 'WEBHOOK_EVENT_PAYLOAD_CONFLICT')
+            ->where('business_id', 'BIZ-GW')
+            ->first();
+        $this->assertNotNull($audit);
+    }
+
+    public function test_different_event_ids_with_same_payment_reference_follow_payment_level_checks(): void
+    {
+        $ctxA = $this->initiateRazorpayCheckout('idem-wh-refreuse-a', 'order_rzp_reuse_a');
+        $payloadA = $this->buildRazorpayCapturedPayload($ctxA['payment_id'], $ctxA['order_id'], 'pay_shared_ref_1');
+
+        $this->postSignedRazorpayWebhook($payloadA, ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_ref_a1'])
+            ->assertStatus(200)
+            ->assertJsonPath('data.payment_status', SubscriptionPayment::STATUS_VERIFIED);
+
+        // Distinct event ID with exact same payment & payment reference hits payment-level idempotency
+        $this->postSignedRazorpayWebhook($payloadA, ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_ref_a2'])
+            ->assertStatus(200)
+            ->assertJsonPath('data.idempotent_replay', true)
+            ->assertJsonPath('data.payment_status', SubscriptionPayment::STATUS_VERIFIED);
+
+        $this->assertSame(
+            2,
+            GatewayWebhookEventRecord::where('gateway_provider', PaymentGatewayConfig::PROVIDER_RAZORPAY)->count()
+        );
+        $this->assertSame(1, BusinessSubscription::where('business_id', 'BIZ-GW')->count());
+
+        // Brand new event ID reusing the same gateway payment_reference on another business's checkout is blocked by verified_reference_slot
+        Business::create(['id' => 'BIZ-GW-2', 'name' => 'Second Gateway Biz', 'owner_uid' => $this->owner->id]);
+        $ctxB = $this->initiateRazorpayCheckout('idem-wh-refreuse-b', 'order_rzp_reuse_b', 'BIZ-GW-2');
+        $payloadB = $this->buildRazorpayCapturedPayload($ctxB['payment_id'], $ctxB['order_id'], 'pay_shared_ref_1');
+
+        $this->postSignedRazorpayWebhook($payloadB, ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_ref_b1'])
+            ->assertStatus(409)
+            ->assertJsonPath('code', 'DUPLICATE_PAYMENT_REFERENCE');
+
+        $this->assertSame(0, BusinessSubscription::where('business_id', 'BIZ-GW-2')->count());
+    }
+
+    public function test_new_event_id_reporting_late_capture_after_cancellation_or_refund_records_evidence_and_grants_no_entitlement(): void
+    {
+        // Cancelled payment receiving a brand-new capture event
+        $ctxCancel = $this->initiateRazorpayCheckout('idem-wh-late-can', 'order_rzp_late_can');
+        $paymentCancel = SubscriptionPayment::findOrFail($ctxCancel['payment_id']);
+        $paymentCancel->status = SubscriptionPayment::STATUS_CANCELLED;
+        $paymentCancel->save();
+
+        $latePayload = $this->buildRazorpayCapturedPayload($ctxCancel['payment_id'], $ctxCancel['order_id'], 'pay_late_can_1');
+        $lateHeaders = ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_late_can_1'];
+
+        $this->postSignedRazorpayWebhook($latePayload, $lateHeaders)
+            ->assertStatus(409)
+            ->assertJsonPath('code', 'INVALID_PAYMENT_STATE_FOR_WEBHOOK');
+
+        $paymentCancel->refresh();
+        $this->assertSame(SubscriptionPayment::STATUS_CANCELLED, $paymentCancel->status);
+        $this->assertNull($paymentCancel->business_subscription_id);
+        $attemptCancel = SubscriptionPaymentAttempt::where('subscription_payment_id', $ctxCancel['payment_id'])->firstOrFail();
+        $this->assertCount(1, $attemptCancel->gateway_response_payload['late_captures'] ?? []);
+        $this->assertSame(0, BusinessSubscription::where('business_id', 'BIZ-GW')->count());
+
+        // Replaying THAT same late-capture event ID is an idempotent 200 and does NOT append a 2nd late capture
+        $this->postSignedRazorpayWebhook($latePayload, $lateHeaders)
+            ->assertStatus(200)
+            ->assertJsonPath('data.idempotent_replay', true);
+
+        $attemptCancel->refresh();
+        $this->assertCount(1, $attemptCancel->gateway_response_payload['late_captures'] ?? []);
+
+        // Refunded payment receiving a brand-new capture event
+        $ctxRefund = $this->initiateRazorpayCheckout('idem-wh-late-ref', 'order_rzp_late_ref');
+        $paymentRefund = SubscriptionPayment::findOrFail($ctxRefund['payment_id']);
+        $paymentRefund->status = SubscriptionPayment::STATUS_REFUNDED;
+        $paymentRefund->refund_reference = 'rfnd_late_1';
+        $paymentRefund->save();
+
+        $lateRefundPayload = $this->buildRazorpayCapturedPayload($ctxRefund['payment_id'], $ctxRefund['order_id'], 'pay_late_ref_1');
+        $this->postSignedRazorpayWebhook($lateRefundPayload, ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_late_ref_1'])
+            ->assertStatus(409)
+            ->assertJsonPath('code', 'INVALID_PAYMENT_STATE_FOR_WEBHOOK');
+
+        $attemptRefund = SubscriptionPaymentAttempt::where('subscription_payment_id', $ctxRefund['payment_id'])->firstOrFail();
+        $this->assertCount(1, $attemptRefund->gateway_response_payload['late_captures'] ?? []);
+        $this->assertSame(0, BusinessSubscription::where('business_id', 'BIZ-GW')->count());
+    }
+
+    public function test_different_event_ids_cannot_bypass_ownership_or_amount_validation(): void
+    {
+        $ctx = $this->initiateRazorpayCheckout('idem-wh-val-1', 'order_rzp_val_1');
+        $otherPaymentId = '00000000-0000-0000-0000-000000000999';
+
+        // Mismatched payment ownership
+        $wrongOwnerPayload = $this->buildRazorpayCapturedPayload($otherPaymentId, $ctx['order_id'], 'pay_val_own_1', 19900);
+        $this->postSignedRazorpayWebhook($wrongOwnerPayload, ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_val_own_1'])
+            ->assertStatus(403);
+
+        // Mismatched amount
+        $wrongAmountPayload = $this->buildRazorpayCapturedPayload($ctx['payment_id'], $ctx['order_id'], 'pay_val_amt_1', 100);
+        $this->postSignedRazorpayWebhook($wrongAmountPayload, ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_val_amt_1'])
+            ->assertStatus(422);
+
+        $payment = SubscriptionPayment::findOrFail($ctx['payment_id']);
+        $this->assertSame(SubscriptionPayment::STATUS_INITIATED, $payment->status);
+        $this->assertSame(0, BusinessSubscription::where('business_id', 'BIZ-GW')->count());
+    }
+
+    public function test_duplicate_pending_and_failed_webhooks_do_not_append_duplicate_payment_events(): void
+    {
+        // Pending via headerless Paytm payload fallback (reordered keys -> identical canonical sha256)
+        $ptmCtx = $this->initiatePaytmCheckout('idem-wh-ptm-pend', 'ORDER_PTM_PEND_1');
+        $pendPayload1 = [
+            'body' => [
+                'orderId' => $ptmCtx['order_id'],
+                'txnId' => 'PTM_TXN_PEND_1',
+                'resultInfo' => ['resultStatus' => 'PENDING', 'resultCode' => '400', 'resultMsg' => 'Pending'],
+                'merchantUniqueReference' => $ptmCtx['payment_id'],
+            ],
+        ];
+        $pendPayload2 = [
+            'body' => [
+                'merchantUniqueReference' => $ptmCtx['payment_id'],
+                'resultInfo' => ['resultMsg' => 'Pending', 'resultStatus' => 'PENDING', 'resultCode' => '400'],
+                'txnId' => 'PTM_TXN_PEND_1',
+                'orderId' => $ptmCtx['order_id'],
+            ],
+        ];
+
+        $this->postSignedPaytmWebhook($pendPayload1)->assertStatus(200)->assertJsonPath('data.idempotent_replay', false);
+        $this->postSignedPaytmWebhook($pendPayload2)->assertStatus(200)->assertJsonPath('data.idempotent_replay', true);
+
+        $this->assertSame(
+            1,
+            SubscriptionPaymentEvent::where('payment_id', $ptmCtx['payment_id'])
+                ->where('reason', 'Gateway webhook reported pending status')
+                ->count()
+        );
+        $pendInbox = GatewayWebhookEventRecord::where('gateway_provider', PaymentGatewayConfig::PROVIDER_PAYTM)->firstOrFail();
+        $this->assertSame(GatewayWebhookEventRecord::SOURCE_PAYLOAD_SHA256_FALLBACK, $pendInbox->event_id_source);
+        $this->assertSame(2, $pendInbox->delivery_count);
+
+        // Terminal failure replay via Razorpay event ID
+        $rzpCtx = $this->initiateRazorpayCheckout('idem-wh-rzp-fail', 'order_rzp_fail_rep');
+        $failPayload = [
+            'event' => 'payment.failed',
+            'payload' => [
+                'payment' => [
+                    'entity' => [
+                        'id' => 'pay_rzp_fail_1',
+                        'order_id' => $rzpCtx['order_id'],
+                        'status' => 'failed',
+                        'error_code' => 'BAD_REQUEST_ERROR',
+                        'error_reason' => 'payment_failed',
+                        'error_description' => 'Payment failed at bank',
+                        'notes' => ['subscription_payment_id' => $rzpCtx['payment_id']],
+                    ],
+                ],
+            ],
+        ];
+        $failHeaders = ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_fail_dup_1'];
+
+        $this->postSignedRazorpayWebhook($failPayload, $failHeaders)->assertStatus(200)->assertJsonPath('data.idempotent_replay', false);
+        $this->postSignedRazorpayWebhook($failPayload, $failHeaders)->assertStatus(200)->assertJsonPath('data.idempotent_replay', true);
+
+        $this->assertSame(
+            1,
+            SubscriptionPaymentEvent::where('payment_id', $rzpCtx['payment_id'])
+                ->where('to_status', SubscriptionPayment::STATUS_FAILED)
+                ->count()
+        );
+
+        // Superseded Attempt #1 failure callback replayed via Paytm payload head.eventId
+        $pair = $this->initiatePrimaryFallbackPair('idem-wh-sup-dup', 'ORDER_PTM_SUP_D1', 'order_rzp_sup_d2');
+        $supPayload = [
+            'head' => ['eventId' => 'ptm_evt_sup_001'],
+            'orderId' => $pair['primary_order_id'],
+            'txnId' => 'PTM_SUP_FAIL_1',
+            'subscription_payment_id' => $pair['payment_id'],
+            'amount_paise' => 19900,
+            'currency' => 'INR',
+            'status' => 'TXN_FAILURE',
+            'failure_classification' => SubscriptionPaymentAttempt::FAILURE_CUSTOMER_DECLINED,
+            'resultMsg' => 'Superseded failure',
+        ];
+        // Note: bindTestPrimaryAdapter ignores payload eventId, so orchestrator computes deterministic fallback hash; either way replay is idempotent
+        $this->postSignedPaytmWebhook($supPayload)->assertStatus(200)->assertJsonPath('data.idempotent_replay', false);
+        $this->postSignedPaytmWebhook($supPayload)->assertStatus(200)->assertJsonPath('data.idempotent_replay', true);
+
+        $this->assertSame(
+            1,
+            SubscriptionPaymentEvent::where('payment_id', $pair['payment_id'])
+                ->where('reason', 'Ignored failure webhook for superseded attempt while newer attempt remains viable')
+                ->count()
+        );
+    }
+
+    public function test_concurrent_duplicate_event_claim_enforces_unique_constraint_and_replays_cleanly(): void
+    {
+        $ctx = $this->initiateRazorpayCheckout('idem-wh-race-1', 'order_rzp_race_1');
+        $payload = $this->buildRazorpayCapturedPayload($ctx['payment_id'], $ctx['order_id'], 'pay_rzp_race_1');
+        $headers = ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_race_001'];
+
+        // Request 1 commits COMPLETED row
+        $this->postSignedRazorpayWebhook($payload, $headers)->assertStatus(200);
+
+        // Database-level unique constraint prevents a duplicate claim row for (provider, gateway_event_id)
+        $duplicateThrew = false;
+        try {
+            GatewayWebhookEventRecord::create([
+                'gateway_provider' => PaymentGatewayConfig::PROVIDER_RAZORPAY,
+                'gateway_event_id' => 'evt_rzp_race_001',
+                'event_id_source' => GatewayWebhookEventRecord::SOURCE_PROVIDER_HEADER,
+                'event_type' => 'WEBHOOK_VERIFIED',
+                'payload_sha256' => str_repeat('a', 64),
+                'processing_status' => GatewayWebhookEventRecord::STATUS_PROCESSING,
+                'delivery_count' => 1,
+                'first_seen_at' => now('UTC'),
+                'last_seen_at' => now('UTC'),
+            ]);
+        } catch (QueryException) {
+            $duplicateThrew = true;
+        }
+        $this->assertTrue($duplicateThrew, 'gwe_provider_event_unique must reject duplicate provider+event_id');
+
+        // Delivery hitting unique-constraint contention falls through to locked read and replays cleanly
+        $this->postSignedRazorpayWebhook($payload, $headers)
+            ->assertStatus(200)
+            ->assertJsonPath('data.idempotent_replay', true)
+            ->assertJsonPath('data.payment_status', SubscriptionPayment::STATUS_VERIFIED);
+
+        $this->assertSame(1, BusinessSubscription::where('business_id', 'BIZ-GW')->count());
+    }
+
+    public function test_distinct_event_ids_with_conflicting_payment_capture_references_return_409(): void
+    {
+        $ctx = $this->initiateRazorpayCheckout('idem-wh-diffcap-1', 'order_rzp_diffcap_1');
+
+        $payload1 = $this->buildRazorpayCapturedPayload($ctx['payment_id'], $ctx['order_id'], 'pay_diffcap_A');
+        $payload2 = $this->buildRazorpayCapturedPayload($ctx['payment_id'], $ctx['order_id'], 'pay_diffcap_B');
+
+        $this->postSignedRazorpayWebhook($payload1, ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_diffcap_1'])
+            ->assertStatus(200)
+            ->assertJsonPath('data.payment_status', SubscriptionPayment::STATUS_VERIFIED);
+
+        $this->postSignedRazorpayWebhook($payload2, ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_diffcap_2'])
+            ->assertStatus(409)
+            ->assertJsonPath('code', 'WEBHOOK_CONFLICT_ALREADY_VERIFIED');
+
+        $payment = SubscriptionPayment::findOrFail($ctx['payment_id']);
+        $this->assertSame('pay_diffcap_A', $payment->payment_reference);
+        $attempt = SubscriptionPaymentAttempt::where('subscription_payment_id', $ctx['payment_id'])->firstOrFail();
+        $this->assertCount(1, $attempt->gateway_response_payload['conflicting_captures'] ?? []);
+        $this->assertSame(1, BusinessSubscription::where('business_id', 'BIZ-GW')->count());
+    }
+
+    public function test_invalid_webhook_signature_is_rejected_without_recording_inbox_row(): void
+    {
+        $ctx = $this->initiateRazorpayCheckout('idem-wh-badsig-1', 'order_rzp_badsig_1');
+        $raw = json_encode($this->buildRazorpayCapturedPayload($ctx['payment_id'], $ctx['order_id']), JSON_THROW_ON_ERROR);
+
+        $this->call('POST', '/api/v1/webhooks/payments/razorpay', [], [], [], [
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_X_RAZORPAY_SIGNATURE' => 'invalid-signature',
+            'HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_badsig_1',
+        ], $raw)->assertStatus(401);
+
+        $this->assertSame(0, GatewayWebhookEventRecord::count());
+    }
+
+    public function test_processing_failure_marks_event_failed_and_retry_reclaims_cleanly(): void
+    {
+        $ctx = $this->initiateRazorpayCheckout('idem-wh-retry-1', 'order_rzp_retry_1');
+        $payload = $this->buildRazorpayCapturedPayload($ctx['payment_id'], $ctx['order_id'], 'pay_rzp_retry_1');
+        $headers = ['HTTP_X_RAZORPAY_EVENT_ID' => 'evt_rzp_retry_001'];
+
+        $realPurchaseService = app(SubscriptionPurchaseService::class);
+        $shouldFailOnce = true;
+        $mock = \Mockery::mock($realPurchaseService)->makePartial();
+        $mock->shouldReceive('verifyPaymentAndCreateEntitlementLocked')
+            ->twice()
+            ->andReturnUsing(function (...$args) use (&$shouldFailOnce, $realPurchaseService) {
+                if ($shouldFailOnce) {
+                    $shouldFailOnce = false;
+                    throw new \RuntimeException('Simulated transient DB failure inside lock');
+                }
+
+                return $realPurchaseService->verifyPaymentAndCreateEntitlementLocked(...$args);
+            });
+        $this->app->instance(SubscriptionPurchaseService::class, $mock);
+
+        // Rebuild orchestrator with mocked purchase service
+        $this->app->forgetInstance(SubscriptionGatewayOrchestrator::class);
+
+        $this->postSignedRazorpayWebhook($payload, $headers)->assertStatus(500);
+
+        $failedRow = GatewayWebhookEventRecord::query()
+            ->where('gateway_provider', PaymentGatewayConfig::PROVIDER_RAZORPAY)
+            ->where('gateway_event_id', 'evt_rzp_retry_001')
+            ->firstOrFail();
+        $this->assertSame(GatewayWebhookEventRecord::STATUS_FAILED, $failedRow->processing_status);
+        $this->assertSame(0, BusinessSubscription::where('business_id', 'BIZ-GW')->count());
+
+        // Retry identical event ID + payload -> reclaims FAILED row & succeeds once without throwing
+        $this->postSignedRazorpayWebhook($payload, $headers)
+            ->assertStatus(200)
+            ->assertJsonPath('data.processed', true)
+            ->assertJsonPath('data.idempotent_replay', false)
+            ->assertJsonPath('data.payment_status', SubscriptionPayment::STATUS_VERIFIED);
+
+        $failedRow->refresh();
+        $this->assertSame(GatewayWebhookEventRecord::STATUS_COMPLETED, $failedRow->processing_status);
+        $this->assertSame(2, $failedRow->delivery_count);
+        $this->assertSame(1, BusinessSubscription::where('business_id', 'BIZ-GW')->count());
+    }
+
+    public function test_paytm_adapter_event_id_extraction_rules_never_fall_back_to_payment_or_order_id(): void
+    {
+        $adapter = app(PaytmGatewayAdapter::class);
+
+        // Undocumented headers or payload envelope fields such as head.requestId must NOT be treated as provider event identity
+        $withRequestId = $adapter->parseWebhookPayload([
+            'head' => ['requestId' => 'req_merchant_123', 'eventId' => 'ptm_evt_unverified'],
+            'body' => ['orderId' => 'ORD_1', 'txnId' => 'TXN_1', 'resultInfo' => ['resultStatus' => 'TXN_SUCCESS']],
+        ], ['x-paytm-event-id' => 'custom_hdr_1']);
+        $this->assertNull($withRequestId->gatewayEventId);
+        $this->assertNull($withRequestId->eventIdSource);
+
+        // Standard Paytm S2S callback returns null so orchestrator computes full-payload SHA-256 fallback
+        $standardCallback = $adapter->parseWebhookPayload([
+            'ORDERID' => 'ORD_1',
+            'TXNID' => 'TXN_1',
+            'STATUS' => 'TXN_SUCCESS',
+            'TXNAMOUNT' => '199.00',
+            'CURRENCY' => 'INR',
+        ], []);
+        $this->assertNull($standardCallback->gatewayEventId);
+        $this->assertNull($standardCallback->eventIdSource);
     }
 }
