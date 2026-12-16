@@ -8,6 +8,7 @@ use App\Models\BusinessSubscriptionFeature;
 use App\Models\BusinessSubscriptionLimit;
 use App\Models\Plan;
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * Captures immutable entitlement instances and feature/limit snapshots from plan templates.
@@ -42,15 +43,30 @@ class SubscriptionSnapshotService
         ?string $actorId = null,
         ?string $pausedBySubscriptionId = null,
     ): BusinessSubscription {
-        if ($plan->isPrivate() && (string) $plan->target_business_id !== $businessId) {
+        if (($plan->isPrivate() || $plan->isPerpetual()) && (string) $plan->target_business_id !== $businessId) {
             throw new SubscriptionException(
-                'Private plan does not belong to the target business.',
+                'Private or perpetual plan does not belong to the target business.',
                 'PRIVATE_PLAN_MISMATCH',
                 403
             );
         }
 
-        if ($plan->duration_seconds <= 0) {
+        if ($plan->isPerpetual()) {
+            if (! $plan->isPrivate()) {
+                throw new SubscriptionException(
+                    'Enterprise perpetual licences must be targeted to a specific business.',
+                    'PERPETUAL_MUST_BE_PRIVATE',
+                    422
+                );
+            }
+            if ((int) $plan->duration_seconds !== 0) {
+                throw new SubscriptionException(
+                    'Perpetual enterprise plans must have zero duration seconds.',
+                    'INVALID_PERPETUAL_DURATION',
+                    422
+                );
+            }
+        } elseif ($plan->duration_seconds <= 0) {
             throw new SubscriptionException(
                 'Plan duration must be greater than zero seconds.',
                 'INVALID_PLAN_DURATION',
@@ -61,8 +77,9 @@ class SubscriptionSnapshotService
         $queueSequence = $this->allocateNextQueueSequence($businessId);
         $isActivating = strtoupper($status) === BusinessSubscription::STATUS_ACTIVE;
         $isPaused = strtoupper($status) === BusinessSubscription::STATUS_PAUSED;
+        $durationSnapshot = $plan->isPerpetual() ? 0 : (int) $plan->duration_seconds;
 
-        $subscription = new BusinessSubscription([
+        $attributes = [
             'business_id' => $businessId,
             'plan_id' => $plan->id,
             'plan_code_snapshot' => $plan->code,
@@ -72,21 +89,26 @@ class SubscriptionSnapshotService
             'plan_version_snapshot' => (int) $plan->plan_version,
             'price_paise_snapshot' => (int) $plan->price_paise,
             'currency_snapshot' => (string) $plan->currency,
-            'duration_seconds_snapshot' => (int) $plan->duration_seconds,
+            'duration_seconds_snapshot' => $durationSnapshot,
             'snapshot_locked_at' => $nowUtc,
             'status' => strtoupper($status),
             'queue_sequence' => $queueSequence,
             'purchased_at' => $nowUtc,
             'activated_at' => $isActivating ? $nowUtc : null,
             'starts_at' => $isActivating ? $nowUtc : null,
-            'expires_at' => $isActivating ? $nowUtc->addSeconds((int) $plan->duration_seconds) : null,
+            'expires_at' => ($isActivating && ! $plan->isPerpetual()) ? $nowUtc->addSeconds($durationSnapshot) : null,
             'paused_at' => $isPaused ? $nowUtc : null,
             'paused_by_subscription_id' => $isPaused ? $pausedBySubscriptionId : null,
             'selected_by_actor_type' => $actorType !== null ? strtoupper($actorType) : null,
             'selected_by_actor_id' => $actorId,
             'source_channel' => strtoupper($sourceChannel),
             'idempotency_key' => $idempotencyKey,
-        ]);
+        ];
+        if (Schema::hasColumn('business_subscriptions', 'entitlement_mode_snapshot')) {
+            $attributes['entitlement_mode_snapshot'] = $plan->entitlementMode();
+        }
+
+        $subscription = new BusinessSubscription($attributes);
         $subscription->syncActiveSlot();
         $subscription->save();
 

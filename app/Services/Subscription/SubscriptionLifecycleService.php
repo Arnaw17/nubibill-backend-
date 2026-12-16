@@ -8,6 +8,8 @@ use App\Models\Plan;
 use App\Models\SubscriptionAuditLog;
 use App\Models\SubscriptionPayment;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * Transactional lifecycle engine for activation, Switch Now, natural expiry,
@@ -114,6 +116,47 @@ class SubscriptionLifecycleService
             ->where('active_business_id', $businessId)
             ->lockForUpdate()
             ->first();
+
+        if ($currentActive && (string) $currentActive->id === (string) $privateSub->id) {
+            return $privateSub->fresh(['featureSnapshots', 'limitSnapshots']);
+        }
+
+        if (in_array(strtoupper((string) $privateSub->status), [
+            BusinessSubscription::STATUS_CANCELLED,
+            BusinessSubscription::STATUS_TERMINATED,
+            BusinessSubscription::STATUS_EXPIRED,
+        ], true)) {
+            throw new SubscriptionException(
+                'Cancelled, terminated, or expired private subscription cannot be activated.',
+                'INVALID_TRANSITION',
+                409
+            );
+        }
+
+        if ($currentActive && $currentActive->isPerpetualSnapshot()) {
+            throw new SubscriptionException(
+                'Business already holds an active enterprise perpetual licence. Revoke it before activating another plan.',
+                'PERPETUAL_LICENSE_ALREADY_ACTIVE',
+                409
+            );
+        }
+
+        if ($privateSub->isPerpetualSnapshot() && Schema::hasColumn('business_subscriptions', 'entitlement_mode_snapshot')) {
+            $otherScheduledPerpetual = BusinessSubscription::query()
+                ->where('business_id', $businessId)
+                ->where('id', '!=', (string) $privateSub->id)
+                ->where('entitlement_mode_snapshot', Plan::MODE_PERPETUAL)
+                ->where('status', BusinessSubscription::STATUS_SCHEDULED)
+                ->lockForUpdate()
+                ->exists();
+            if ($otherScheduledPerpetual) {
+                throw new SubscriptionException(
+                    'Another enterprise perpetual licence is already scheduled for this business.',
+                    'PERPETUAL_LICENSE_ALREADY_SCHEDULED',
+                    409
+                );
+            }
+        }
 
         if ($currentActive && (string) $currentActive->id !== (string) $privateSub->id) {
             // D1: Do not pause an active public subscription; defer private activation until natural expiry.
@@ -261,7 +304,17 @@ class SubscriptionLifecycleService
                 ->lockForUpdate()
                 ->first();
 
-            if ($currentActive && $currentActive->isPrivateSnapshot()) {
+            if ($currentActive && $currentActive->isPerpetualSnapshot()) {
+                throw new SubscriptionException(
+                    'Customer switching is prohibited while an enterprise perpetual licence is active.',
+                    'PERPETUAL_LICENSE_SWITCH_PROHIBITED',
+                    403
+                );
+            }
+
+            if ($currentActive && $currentActive->isPublicSnapshot()) {
+                // Allow customer switch between public plans below; private active plans cannot be switched.
+            } elseif ($currentActive && $currentActive->isPrivateSnapshot()) {
                 throw new SubscriptionException(
                     'Customer switching is prohibited while a private subscription is active.',
                     'PRIVATE_PLAN_SWITCH_PROHIBITED',
@@ -280,6 +333,14 @@ class SubscriptionLifecycleService
                     'Selected subscription does not belong to this business.',
                     'SUBSCRIPTION_NOT_FOUND',
                     404
+                );
+            }
+
+            if ($target->isPerpetualSnapshot()) {
+                throw new SubscriptionException(
+                    'Enterprise perpetual licences cannot be selected through customer switching.',
+                    'PERPETUAL_LICENSE_SWITCH_PROHIBITED',
+                    403
                 );
             }
 
@@ -463,6 +524,45 @@ class SubscriptionLifecycleService
         string $reason,
         ?CarbonImmutable $atUtc = null,
     ): BusinessSubscription {
+        return $this->cancelOrRevokeSubscriptionLocked(
+            businessId: $businessId,
+            subscriptionId: $subscriptionId,
+            adminActorId: $adminActorId,
+            reason: $reason,
+            requirePerpetual: false,
+            atUtc: $atUtc,
+        );
+    }
+
+    /**
+     * Administratively revoke a business's enterprise perpetual licence, invalidate
+     * all issued offline tokens, and resume any previously paused public queue items.
+     */
+    public function revokePerpetualLicense(
+        string $businessId,
+        string $subscriptionId,
+        string $adminActorId,
+        string $reason,
+        ?CarbonImmutable $atUtc = null,
+    ): BusinessSubscription {
+        return $this->cancelOrRevokeSubscriptionLocked(
+            businessId: $businessId,
+            subscriptionId: $subscriptionId,
+            adminActorId: $adminActorId,
+            reason: $reason,
+            requirePerpetual: true,
+            atUtc: $atUtc,
+        );
+    }
+
+    private function cancelOrRevokeSubscriptionLocked(
+        string $businessId,
+        string $subscriptionId,
+        string $adminActorId,
+        string $reason,
+        bool $requirePerpetual,
+        ?CarbonImmutable $atUtc = null,
+    ): BusinessSubscription {
         if (trim($adminActorId) === '') {
             throw new SubscriptionException('Administrative cancellation requires an actor ID.', 'ADMIN_ACTOR_REQUIRED', 403);
         }
@@ -475,6 +575,7 @@ class SubscriptionLifecycleService
             $subscriptionId,
             $adminActorId,
             $reason,
+            $requirePerpetual,
         ): BusinessSubscription {
             $sub = BusinessSubscription::query()
                 ->where('id', $subscriptionId)
@@ -484,6 +585,10 @@ class SubscriptionLifecycleService
 
             if (! $sub) {
                 throw new SubscriptionException('Subscription not found for this business.', 'SUBSCRIPTION_NOT_FOUND', 404);
+            }
+
+            if ($requirePerpetual && ! $sub->isPerpetualSnapshot()) {
+                throw new SubscriptionException('Target entitlement is not a perpetual enterprise licence.', 'NOT_A_PERPETUAL_LICENSE', 422);
             }
 
             if (strtoupper((string) $sub->status) === BusinessSubscription::STATUS_CANCELLED) {
@@ -501,9 +606,11 @@ class SubscriptionLifecycleService
                 );
             }
 
-            $wasActivePrivate = strtoupper((string) $sub->status) === BusinessSubscription::STATUS_ACTIVE && $sub->isPrivateSnapshot();
+            $wasActivePrivateOrPerpetual = strtoupper((string) $sub->status) === BusinessSubscription::STATUS_ACTIVE
+                && ($sub->isPrivateSnapshot() || $sub->isPerpetualSnapshot());
             $prevState = [
                 'status' => $sub->status,
+                'entitlement_mode' => $sub->entitlementMode(),
                 'queue_sequence' => (int) $sub->queue_sequence,
                 'expires_at' => $sub->expires_at?->toIso8601String(),
             ];
@@ -538,9 +645,10 @@ class SubscriptionLifecycleService
                 );
             }
 
+            $isPerpetual = $sub->isPerpetualSnapshot();
             $this->ledger->recordAudit(
                 businessId: $businessId,
-                eventType: 'SUBSCRIPTION_CANCELLED_ADMIN',
+                eventType: $isPerpetual ? 'PERPETUAL_LICENSE_REVOKED_ADMIN' : 'SUBSCRIPTION_CANCELLED_ADMIN',
                 actorType: SubscriptionAuditLog::ACTOR_SUPERUSER,
                 actorId: $adminActorId,
                 businessSubscriptionId: (string) $sub->id,
@@ -548,6 +656,7 @@ class SubscriptionLifecycleService
                 previousState: $prevState,
                 newState: [
                     'status' => BusinessSubscription::STATUS_CANCELLED,
+                    'entitlement_mode' => $sub->entitlementMode(),
                     'cancelled_at' => $nowUtc->toIso8601String(),
                     'queue_sequence' => (int) $sub->queue_sequence,
                 ],
@@ -558,13 +667,13 @@ class SubscriptionLifecycleService
                 businessId: $businessId,
                 actorType: SubscriptionAuditLog::ACTOR_SUPERUSER,
                 actorId: $adminActorId,
-                reason: "Subscription cancelled: {$reason}",
+                reason: $isPerpetual ? "Enterprise perpetual licence revoked: {$reason}" : "Subscription cancelled: {$reason}",
                 nowUtc: $nowUtc,
-                auditEventType: 'LICENSE_INVALIDATED_ON_CANCELLATION',
+                auditEventType: $isPerpetual ? 'LICENSE_INVALIDATED_ON_PERPETUAL_REVOCATION' : 'LICENSE_INVALIDATED_ON_CANCELLATION',
                 onlySubscriptionId: (string) $sub->id,
             );
 
-            if ($wasActivePrivate) {
+            if ($wasActivePrivateOrPerpetual) {
                 $this->resumePausedPublicQueueLocked($businessId, $sub, $nowUtc, $adminActorId);
             }
 
@@ -706,11 +815,25 @@ class SubscriptionLifecycleService
                 );
             }
 
-            $payment->status = SubscriptionPayment::STATUS_REFUND_PROCESSING;
-            if ($gatewayRefundReference !== null && $gatewayRefundReference !== '') {
-                $payment->refund_reference = $gatewayRefundReference;
+            $normalizedGatewayRefundRef = $gatewayRefundReference !== null ? trim($gatewayRefundReference) : null;
+            if ($normalizedGatewayRefundRef !== null && $normalizedGatewayRefundRef !== '') {
+                $this->assertUniqueRefundReferenceLocked($payment, $normalizedGatewayRefundRef);
+                $payment->refund_reference = $normalizedGatewayRefundRef;
             }
-            $payment->save();
+
+            $payment->status = SubscriptionPayment::STATUS_REFUND_PROCESSING;
+            $payment->syncReferenceSlots();
+
+            try {
+                $payment->save();
+            } catch (QueryException $e) {
+                $mapped = SubscriptionPayment::mapUniqueConstraintException($e);
+                if ($mapped !== null) {
+                    throw $mapped;
+                }
+
+                throw $e;
+            }
 
             $this->ledger->recordPaymentEvent(
                 payment: $payment,
@@ -718,7 +841,7 @@ class SubscriptionLifecycleService
                 toStatus: SubscriptionPayment::STATUS_REFUND_PROCESSING,
                 actorType: $actorType,
                 actorId: $actorId,
-                externalReference: $gatewayRefundReference,
+                externalReference: $normalizedGatewayRefundRef !== '' ? $normalizedGatewayRefundRef : null,
                 reason: $reason ?? 'Refund submitted for gateway processing',
                 occurredAtUtc: $nowUtc,
             );
@@ -748,7 +871,8 @@ class SubscriptionLifecycleService
             );
         }
 
-        if (trim($refundReference) === '') {
+        $normalizedRefundReference = trim($refundReference);
+        if ($normalizedRefundReference === '') {
             throw new SubscriptionException(
                 'Refund confirmation requires a verified refund reference.',
                 'REFUND_REFERENCE_REQUIRED',
@@ -761,7 +885,7 @@ class SubscriptionLifecycleService
             $paymentId,
             $normalizedActorType,
             $actorId,
-            $refundReference,
+            $normalizedRefundReference,
             $reason,
         ): SubscriptionPayment {
             $payment = SubscriptionPayment::query()
@@ -776,6 +900,15 @@ class SubscriptionLifecycleService
 
             $currentStatus = strtoupper((string) $payment->status);
             if ($currentStatus === SubscriptionPayment::STATUS_REFUNDED) {
+                $existingRefundRef = trim((string) ($payment->refund_reference ?? ''));
+                if ($existingRefundRef !== '' && $existingRefundRef !== $normalizedRefundReference) {
+                    throw new SubscriptionException(
+                        "Payment '{$payment->id}' has already been refunded with a different refund reference.",
+                        'REFUND_REFERENCE_CONFLICT',
+                        409
+                    );
+                }
+
                 return $payment;
             }
 
@@ -790,10 +923,23 @@ class SubscriptionLifecycleService
                 );
             }
 
+            $this->assertUniqueRefundReferenceLocked($payment, $normalizedRefundReference);
+
             $payment->status = SubscriptionPayment::STATUS_REFUNDED;
             $payment->refunded_at = $nowUtc;
-            $payment->refund_reference = $refundReference;
-            $payment->save();
+            $payment->refund_reference = $normalizedRefundReference;
+            $payment->syncReferenceSlots();
+
+            try {
+                $payment->save();
+            } catch (QueryException $e) {
+                $mapped = SubscriptionPayment::mapUniqueConstraintException($e);
+                if ($mapped !== null) {
+                    throw $mapped;
+                }
+
+                throw $e;
+            }
 
             $this->ledger->recordPaymentEvent(
                 payment: $payment,
@@ -801,7 +947,7 @@ class SubscriptionLifecycleService
                 toStatus: SubscriptionPayment::STATUS_REFUNDED,
                 actorType: $normalizedActorType,
                 actorId: $actorId,
-                externalReference: $refundReference,
+                externalReference: $normalizedRefundReference,
                 reason: $reason ?? 'Verified refund confirmation recorded',
                 occurredAtUtc: $nowUtc,
             );
@@ -817,7 +963,7 @@ class SubscriptionLifecycleService
                 previousState: ['status' => $currentStatus],
                 newState: [
                     'status' => SubscriptionPayment::STATUS_REFUNDED,
-                    'refund_reference' => $refundReference,
+                    'refund_reference' => $normalizedRefundReference,
                     'refunded_at' => $nowUtc->toIso8601String(),
                 ],
                 occurredAtUtc: $nowUtc,
@@ -825,6 +971,32 @@ class SubscriptionLifecycleService
 
             return $payment->fresh(['events']);
         }, $atUtc);
+    }
+
+    private function assertUniqueRefundReferenceLocked(SubscriptionPayment $payment, string $normalizedRefundReference): void
+    {
+        $provider = strtoupper(trim((string) ($payment->gateway_provider ?? '')));
+
+        $query = SubscriptionPayment::query()
+            ->where('id', '!=', (string) $payment->id)
+            ->where('refund_reference', $normalizedRefundReference)
+            ->whereIn('status', SubscriptionPayment::REFUND_REFERENCE_ACTIVE_STATUSES);
+
+        if ($provider !== '') {
+            $query->where('gateway_provider', $provider);
+        } else {
+            $query->where(function ($sub): void {
+                $sub->whereNull('gateway_provider')->orWhere('gateway_provider', '');
+            });
+        }
+
+        if ($query->lockForUpdate()->exists()) {
+            throw new SubscriptionException(
+                "Refund reference '{$normalizedRefundReference}' has already been claimed by another payment.",
+                'DUPLICATE_REFUND_REFERENCE',
+                409
+            );
+        }
     }
 
     private function activatePrivateNowLocked(
@@ -869,11 +1041,14 @@ class SubscriptionLifecycleService
         }
 
         $prevPrivate = ['status' => $privateSub->status];
+        $isPerpetual = $privateSub->isPerpetualSnapshot();
         $privateSub->status = BusinessSubscription::STATUS_ACTIVE;
         $privateSub->syncActiveSlot();
         $privateSub->activated_at = $nowUtc;
         $privateSub->starts_at = $startsAtUtc;
-        $privateSub->expires_at = $startsAtUtc->addSeconds((int) $privateSub->duration_seconds_snapshot);
+        $privateSub->expires_at = $isPerpetual
+            ? null
+            : $startsAtUtc->addSeconds((int) $privateSub->duration_seconds_snapshot);
         $privateSub->selected_by_actor_type = strtoupper($actorType);
         $privateSub->selected_by_actor_id = $actorId;
         $privateSub->source_channel = $actorType === SubscriptionAuditLog::ACTOR_SYSTEM
@@ -884,7 +1059,7 @@ class SubscriptionLifecycleService
 
         $this->ledger->recordAudit(
             businessId: $businessId,
-            eventType: 'PRIVATE_SUBSCRIPTION_ACTIVATED',
+            eventType: $isPerpetual ? 'PERPETUAL_LICENSE_ACTIVATED' : 'PRIVATE_SUBSCRIPTION_ACTIVATED',
             actorType: $actorType,
             actorId: $actorId,
             businessSubscriptionId: (string) $privateSub->id,
@@ -893,6 +1068,7 @@ class SubscriptionLifecycleService
             previousState: $prevPrivate,
             newState: [
                 'status' => BusinessSubscription::STATUS_ACTIVE,
+                'entitlement_mode' => $privateSub->entitlementMode(),
                 'starts_at' => $privateSub->starts_at?->toIso8601String(),
                 'expires_at' => $privateSub->expires_at?->toIso8601String(),
                 'queue_sequence' => (int) $privateSub->queue_sequence,

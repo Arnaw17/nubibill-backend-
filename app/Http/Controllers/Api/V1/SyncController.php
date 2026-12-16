@@ -7,6 +7,7 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Services\EmployeePermissionService;
 use App\Services\InvoiceCreationService;
+use App\Services\ProductFieldConfigService;
 use App\Services\Subscription\SubscriptionLimitEnforcer;
 use Carbon\Carbon;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -266,6 +267,16 @@ class SyncController extends Controller
                         $existingDecoded = self::decodeFields($existingPayload['fields'] ?? []);
                         $mergedFields = array_merge($existingDecoded, $decoded);
 
+                        if ($collection === 'products') {
+                            $this->enforceSyncedProductCustomFields(
+                                $mergedFields,
+                                $existingDecoded,
+                                $decoded,
+                                $existing,
+                                $isDeleted === 1,
+                            );
+                        }
+
                         $payload = [
                             '_documentId' => $id,
                             '_documentPath' => $docPath,
@@ -414,6 +425,100 @@ class SyncController extends Controller
             'invoices' => $status !== 'CANCELLED' ? $enforcer->enforceResourceLimit($businessId, 'max_monthly_bills') : null,
             default => null,
         };
+    }
+
+    /**
+     * Validate product custom fields via the canonical ProductFieldConfigService.
+     *
+     * @param  array<string, mixed>  $mergedFields
+     * @param  array<string, mixed>  $existingDecoded
+     * @param  array<string, mixed>  $decoded
+     */
+    private function enforceSyncedProductCustomFields(
+        array &$mergedFields,
+        array $existingDecoded,
+        array $decoded,
+        ?object $existing,
+        bool $isDeleted,
+    ): void {
+        if ($isDeleted) {
+            return;
+        }
+
+        $businessId = trim((string) (
+            $mergedFields['businessId']
+            ?? $mergedFields['business_id']
+            ?? ($existing->business_id ?? '')
+        ));
+        if ($businessId === '') {
+            return;
+        }
+
+        $categoryId = trim((string) (
+            $mergedFields['categoryId']
+            ?? $mergedFields['category_id']
+            ?? ''
+        ));
+
+        $existingCustom = is_array($existingDecoded['customFields'] ?? null)
+            ? $existingDecoded['customFields']
+            : (is_array($existingDecoded['custom_fields'] ?? null)
+                ? $existingDecoded['custom_fields']
+                : (is_array(($existingDecoded['attributeValues']['customAttributes'] ?? null))
+                    ? $existingDecoded['attributeValues']['customAttributes']
+                    : []));
+
+        $hasCustomKey = array_key_exists('customFields', $decoded)
+            || array_key_exists('custom_fields', $decoded);
+        $hasAttrCustom = is_array($decoded['attributeValues'] ?? null)
+            && array_key_exists('customAttributes', $decoded['attributeValues']);
+        $hasCategoryKey = array_key_exists('categoryId', $decoded)
+            || array_key_exists('category_id', $decoded);
+
+        $isUpdate = $existing !== null;
+        if ($isUpdate && ! $hasCustomKey && ! $hasAttrCustom && ! $hasCategoryKey) {
+            return;
+        }
+
+        $fieldService = app(ProductFieldConfigService::class);
+        if ($hasCustomKey) {
+            $submittedCustom = is_array($decoded['customFields'] ?? null)
+                ? $decoded['customFields']
+                : (is_array($decoded['custom_fields'] ?? null) ? $decoded['custom_fields'] : []);
+        } elseif ($hasAttrCustom) {
+            $incomingAttrCustom = is_array($decoded['attributeValues']['customAttributes'])
+                ? $decoded['attributeValues']['customAttributes']
+                : [];
+            $hasDefs = $categoryId !== ''
+                && ! empty($fieldService->resolveForBusinessCategory($businessId, $categoryId, true)['fields']);
+            if (! $hasDefs && empty($existingCustom)) {
+                // Preserve legacy non-dynamic customAttributes (e.g. Construction Accessories) when no definitions exist.
+                return;
+            }
+            $submittedCustom = $incomingAttrCustom;
+        } else {
+            $submittedCustom = $existingCustom;
+        }
+
+        $validatedCustom = $fieldService->validateProductCustomFields(
+            businessId: $businessId,
+            categoryId: $categoryId !== '' ? $categoryId : null,
+            submittedValues: $submittedCustom,
+            existingValues: $existingCustom,
+            isUpdate: $isUpdate,
+        );
+
+        if ($validatedCustom['has_definitions'] || $hasCustomKey || ! empty($validatedCustom['values'])) {
+            $mergedFields['customFields'] = $validatedCustom['values'];
+            $mergedFields['customFieldConfigVersion'] = $validatedCustom['config_version'];
+            if ($validatedCustom['has_definitions']) {
+                $attrMap = is_array($mergedFields['attributeValues'] ?? null)
+                    ? $mergedFields['attributeValues']
+                    : [];
+                $attrMap['customAttributes'] = $validatedCustom['values'];
+                $mergedFields['attributeValues'] = $attrMap;
+            }
+        }
     }
 
     private function enforceSyncedInvoicePurchaseFloor(string $businessId, array $items): void
@@ -913,10 +1018,27 @@ class SyncController extends Controller
         ];
 
         try {
-            $row = DB::transaction(function () use ($request, $table, $id, $docPath, $decoded, $payload, $now): array {
+            $row = DB::transaction(function () use ($request, $table, $id, $docPath, $decoded, $payload, $now, &$rawFields): array {
                 $existing = DB::table($table)->where('id', $id)->lockForUpdate()->first();
                 $this->authorizeSyncWrite($request, $table, $id, $decoded, $existing);
                 $this->enforceSyncSubscription($table, $existing, $decoded, false, $request->user());
+
+                if ($table === 'products') {
+                    $existingPayload = $existing ? (json_decode($existing->payload, true) ?: []) : [];
+                    $existingDecoded = self::decodeFields($existingPayload['fields'] ?? []);
+                    $mergedFields = array_merge($existingDecoded, $decoded);
+                    $status = strtoupper((string) ($mergedFields['status'] ?? 'ACTIVE'));
+                    $isDeleted = ! empty($mergedFields['isDeleted']) || $status === 'DELETED';
+                    $this->enforceSyncedProductCustomFields(
+                        $mergedFields,
+                        $existingDecoded,
+                        $decoded,
+                        $existing,
+                        $isDeleted,
+                    );
+                    $payload['fields'] = self::formatFirestoreFields($mergedFields);
+                    $rawFields = $payload['fields'];
+                }
 
                 $row = $this->mapRowColumns($table, $id, $docPath, $decoded, $payload, $existing, $now);
 
@@ -931,6 +1053,15 @@ class SyncController extends Controller
             });
         } catch (SubscriptionException $e) {
             return $e->render($request);
+        } catch (ValidationException $e) {
+            return response()->json([
+                'error' => [
+                    'code' => 422,
+                    'message' => collect($e->errors())->flatten()->first() ?: 'Validation failed.',
+                    'status' => 'INVALID_ARGUMENT',
+                    'details' => $e->errors(),
+                ],
+            ], 422);
         } catch (AuthorizationException $e) {
             return response()->json([
                 'error' => [

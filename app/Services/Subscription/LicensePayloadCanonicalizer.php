@@ -3,6 +3,7 @@
 namespace App\Services\Subscription;
 
 use App\Exceptions\SubscriptionException;
+use App\Models\Plan;
 use JsonException;
 
 /**
@@ -12,13 +13,37 @@ class LicensePayloadCanonicalizer
 {
     public const SCHEMA_VERSION = 1;
 
+    public const SCHEMA_VERSION_PERPETUAL = 2;
+
     /**
-     * Required top-level keys in schema_version 1.
+     * Required top-level keys in schema_version 1 (duration subscriptions).
      *
      * @var list<string>
      */
     public const REQUIRED_KEYS_V1 = [
         'schema_version',
+        'license_id',
+        'business_id',
+        'subscription_id',
+        'subscription_status',
+        'issued_at',
+        'expires_at',
+        'server_time',
+        'offline_verification_ttl_seconds',
+        'token_version',
+        'features',
+        'limits',
+        'signing_key_id',
+    ];
+
+    /**
+     * Required top-level keys in schema_version 2 (enterprise perpetual licences).
+     *
+     * @var list<string>
+     */
+    public const REQUIRED_KEYS_V2 = [
+        'schema_version',
+        'entitlement_mode',
         'license_id',
         'business_id',
         'subscription_id',
@@ -46,14 +71,39 @@ class LicensePayloadCanonicalizer
         string $subscriptionId,
         string $subscriptionStatus,
         int $issuedAtUtc,
-        int $expiresAtUtc,
+        ?int $expiresAtUtc,
         int $serverTimeUtc,
         int $offlineVerificationTtlSeconds,
         int $tokenVersion,
         array $features,
         array $limits,
         string $signingKeyId,
+        int $schemaVersion = self::SCHEMA_VERSION,
+        ?string $entitlementMode = null,
     ): array {
+        if (! in_array($schemaVersion, [self::SCHEMA_VERSION, self::SCHEMA_VERSION_PERPETUAL], true)) {
+            throw new SubscriptionException(
+                'Unsupported license payload schema version.',
+                'UNSUPPORTED_SCHEMA_VERSION',
+                422
+            );
+        }
+
+        if ($schemaVersion === self::SCHEMA_VERSION_PERPETUAL) {
+            if (strtoupper(trim((string) $entitlementMode)) !== Plan::MODE_PERPETUAL || $expiresAtUtc !== null) {
+                throw new SubscriptionException(
+                    'Perpetual license payloads require PERPETUAL entitlement_mode and null expires_at.',
+                    'MALFORMED_PAYLOAD',
+                    422
+                );
+            }
+        } elseif ($expiresAtUtc === null) {
+            throw new SubscriptionException(
+                'Duration subscription license payloads require integer expires_at.',
+                'MALFORMED_PAYLOAD',
+                422
+            );
+        }
         ksort($features, SORT_STRING);
         $normalizedFeatures = [];
         foreach ($features as $key => $enabled) {
@@ -96,7 +146,7 @@ class LicensePayloadCanonicalizer
         }
 
         $payload = [
-            'schema_version' => self::SCHEMA_VERSION,
+            'schema_version' => $schemaVersion,
             'license_id' => $licenseId,
             'business_id' => $businessId,
             'subscription_id' => $subscriptionId,
@@ -110,6 +160,10 @@ class LicensePayloadCanonicalizer
             'limits' => $normalizedLimits,
             'signing_key_id' => $signingKeyId,
         ];
+
+        if ($schemaVersion === self::SCHEMA_VERSION_PERPETUAL) {
+            $payload['entitlement_mode'] = Plan::MODE_PERPETUAL;
+        }
 
         ksort($payload, SORT_STRING);
 
@@ -176,7 +230,8 @@ class LicensePayloadCanonicalizer
         }
 
         $schemaVersion = $decoded['schema_version'] ?? null;
-        if (! is_int($schemaVersion) || $schemaVersion !== self::SCHEMA_VERSION) {
+        if (! is_int($schemaVersion)
+            || ! in_array($schemaVersion, [self::SCHEMA_VERSION, self::SCHEMA_VERSION_PERPETUAL], true)) {
             throw new SubscriptionException(
                 'Unsupported license payload schema version.',
                 'UNSUPPORTED_SCHEMA_VERSION',
@@ -184,7 +239,11 @@ class LicensePayloadCanonicalizer
             );
         }
 
-        foreach (self::REQUIRED_KEYS_V1 as $requiredKey) {
+        $requiredKeys = $schemaVersion === self::SCHEMA_VERSION_PERPETUAL
+            ? self::REQUIRED_KEYS_V2
+            : self::REQUIRED_KEYS_V1;
+
+        foreach ($requiredKeys as $requiredKey) {
             if (! array_key_exists($requiredKey, $decoded)) {
                 throw new SubscriptionException(
                     "Missing required license payload field '{$requiredKey}'.",
@@ -194,7 +253,7 @@ class LicensePayloadCanonicalizer
             }
         }
 
-        $unexpectedKeys = array_diff(array_keys($decoded), self::REQUIRED_KEYS_V1);
+        $unexpectedKeys = array_diff(array_keys($decoded), $requiredKeys);
         if ($unexpectedKeys !== []) {
             throw new SubscriptionException(
                 'Unexpected top-level field in license payload.',
@@ -211,8 +270,19 @@ class LicensePayloadCanonicalizer
             throw new SubscriptionException('Invalid string identifier in license payload.', 'MALFORMED_PAYLOAD', 422);
         }
 
+        if ($schemaVersion === self::SCHEMA_VERSION_PERPETUAL) {
+            if ($decoded['entitlement_mode'] !== Plan::MODE_PERPETUAL || $decoded['expires_at'] !== null) {
+                throw new SubscriptionException(
+                    'Perpetual license payload must have PERPETUAL entitlement_mode and null expires_at.',
+                    'MALFORMED_PAYLOAD',
+                    422
+                );
+            }
+        } elseif (! is_int($decoded['expires_at'])) {
+            throw new SubscriptionException('Invalid numeric timestamp or version in license payload.', 'MALFORMED_PAYLOAD', 422);
+        }
+
         if (! is_int($decoded['issued_at'])
-            || ! is_int($decoded['expires_at'])
             || ! is_int($decoded['server_time'])
             || ! is_int($decoded['offline_verification_ttl_seconds'])
             || ! is_int($decoded['token_version'])

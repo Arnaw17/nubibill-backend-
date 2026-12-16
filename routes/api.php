@@ -24,6 +24,7 @@ use App\Http\Controllers\Api\V1\OtaUpdateController;
 use App\Http\Controllers\Api\V1\PaymentWebhookController;
 use App\Http\Controllers\Api\V1\PayrollController;
 use App\Http\Controllers\Api\V1\ProductController;
+use App\Http\Controllers\Api\V1\ProductFieldDefinitionController;
 use App\Http\Controllers\Api\V1\PurchaseController;
 use App\Http\Controllers\Api\V1\QuotationController;
 use App\Http\Controllers\Api\V1\ReportController;
@@ -66,6 +67,8 @@ Route::prefix('v1')->group(function () {
         ->middleware(['auth:sanctum', 'active']);
     Route::post('/product-masters', [ProductController::class, 'storeMaster'])
         ->middleware(['auth:sanctum', 'active', 'permission:product.create,products.create']);
+    Route::get('/product-field-definitions', [ProductFieldDefinitionController::class, 'indexForBusiness'])
+        ->middleware(['auth:sanctum', 'active']);
 
     // Dynamic Category Attributes & Measurement Units Configuration (Gravels & Construction Accessories)
     Route::middleware(['auth:sanctum', 'active'])->prefix('category-config')->group(function () {
@@ -507,12 +510,6 @@ Route::prefix('v1')->group(function () {
             Route::get('/overview', [SuperUserController::class, 'overview']);
             Route::get('/live-sessions', [SuperUserController::class, 'liveSessions']);
             Route::get('/screen-traces', [SuperUserController::class, 'screenTraces']);
-            Route::get('/feature-flags', [SuperUserController::class, 'featureFlags']);
-            Route::post('/feature-flags/toggle', [SuperUserController::class, 'toggleFeature']);
-            Route::post('/feature-flags', [SuperUserController::class, 'saveFeature']);
-            Route::get('/user-overrides', [SuperUserController::class, 'userOverrides']);
-            Route::post('/user-overrides/toggle', [SuperUserController::class, 'toggleUserOverride']);
-            Route::delete('/user-overrides', [SuperUserController::class, 'removeUserOverride']);
             Route::get('/users-search', [SuperUserController::class, 'searchUsers']);
             Route::post('/sessions/{sessionId}/terminate', [SuperUserController::class, 'terminateSession']);
             Route::get('/owners', [SuperUserController::class, 'owners']);
@@ -559,13 +556,21 @@ Route::prefix('v1')->group(function () {
                 Route::get('/local-sql/{jobId}/download', [SuperUserDataTransferController::class, 'downloadLocalSql']);
             });
 
-            // SuperUser Subscription, Plans, Payments, Licensing & Gateway Administration (Platform SuperUser only)
+            // SuperUser Subscription, Plans, Payments, Licensing, Kill-Switch & Gateway Administration (Platform SuperUser only)
             Route::middleware('superuser')->group(function () {
+                Route::get('/feature-flags', [SuperUserController::class, 'featureFlags']);
+                Route::post('/feature-flags/toggle', [SuperUserController::class, 'toggleFeature']);
+                Route::post('/feature-flags', [SuperUserController::class, 'saveFeature']);
+                Route::get('/user-overrides', [SuperUserController::class, 'userOverrides']);
+                Route::post('/user-overrides/toggle', [SuperUserController::class, 'toggleUserOverride']);
+                Route::delete('/user-overrides', [SuperUserController::class, 'removeUserOverride']);
+
                 Route::get('/plans', [SuperUserSubscriptionController::class, 'indexPlans']);
                 Route::post('/plans', [SuperUserSubscriptionController::class, 'storePublicPlan']);
                 Route::put('/plans/{planId}', [SuperUserSubscriptionController::class, 'updatePublicPlan'])->whereNumber('planId');
                 Route::patch('/plans/{planId}/status', [SuperUserSubscriptionController::class, 'togglePlanStatus'])->whereNumber('planId');
                 Route::post('/plans/private', [SuperUserSubscriptionController::class, 'storePrivatePlan']);
+                Route::post('/plans/perpetual', [SuperUserSubscriptionController::class, 'storePerpetualPlan']);
 
                 Route::get('/businesses/{businessId}/subscriptions', [SuperUserSubscriptionController::class, 'businessOverview']);
                 Route::get('/businesses/{businessId}/subscription-audits', [SuperUserSubscriptionController::class, 'businessAudits']);
@@ -573,6 +578,9 @@ Route::prefix('v1')->group(function () {
                 Route::post('/businesses/{businessId}/subscriptions/{subscriptionId}/verify-private-payment', [SuperUserSubscriptionController::class, 'verifyPrivatePlanPayment']);
                 Route::post('/businesses/{businessId}/subscriptions/{subscriptionId}/activate-private', [SuperUserSubscriptionController::class, 'activatePrivateSubscription']);
                 Route::post('/businesses/{businessId}/subscriptions/{subscriptionId}/cancel', [SuperUserSubscriptionController::class, 'cancelSubscription']);
+                Route::post('/businesses/{businessId}/perpetual-licenses/assign', [SuperUserSubscriptionController::class, 'assignPerpetualLicense']);
+                Route::post('/businesses/{businessId}/perpetual-licenses/{subscriptionId}/verify-payment', [SuperUserSubscriptionController::class, 'verifyPerpetualPayment']);
+                Route::post('/businesses/{businessId}/perpetual-licenses/{subscriptionId}/revoke', [SuperUserSubscriptionController::class, 'revokePerpetualLicense']);
                 Route::post('/businesses/{businessId}/subscriptions/suspend', [SuperUserSubscriptionController::class, 'suspendSubscription']);
                 Route::post('/businesses/{businessId}/subscriptions/restore', [SuperUserSubscriptionController::class, 'restoreSubscription']);
                 Route::put('/businesses/{businessId}/feature-overrides', [SuperUserSubscriptionController::class, 'upsertFeatureOverrides']);
@@ -597,6 +605,13 @@ Route::prefix('v1')->group(function () {
 
                 Route::get('/payment-gateways', [SuperUserSubscriptionController::class, 'indexGateways']);
                 Route::put('/payment-gateways/{provider}', [SuperUserSubscriptionController::class, 'updateGateway']);
+
+                // Dynamic Business Configuration — Product Field Definitions (Platform SuperUser only)
+                Route::get('/field-definitions', [ProductFieldDefinitionController::class, 'indexSuperUser']);
+                Route::post('/field-definitions', [ProductFieldDefinitionController::class, 'storeSuperUser']);
+                Route::put('/field-definitions/{id}', [ProductFieldDefinitionController::class, 'updateSuperUser']);
+                Route::patch('/field-definitions/{id}/toggle', [ProductFieldDefinitionController::class, 'toggleSuperUser']);
+                Route::post('/field-definitions/reorder', [ProductFieldDefinitionController::class, 'reorderSuperUser']);
             });
 
             // Super User Master Data Management Routes

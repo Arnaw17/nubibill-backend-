@@ -20,6 +20,7 @@ use App\Services\Subscription\SubscriptionLicenseService;
 use App\Services\Subscription\SubscriptionLifecycleService;
 use App\Services\Subscription\SubscriptionPurchaseService;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\QueryException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -48,6 +49,7 @@ class SubscriptionLifecycleEngineTest extends TestCase
         (require database_path('migrations/2026_12_10_000003_create_subscription_overrides_payments_audit_and_licenses_tables.php'))->up();
         (require database_path('migrations/2026_12_10_000004_add_signing_active_slot_and_license_idempotency.php'))->up();
         (require database_path('migrations/2026_12_10_000006_add_lifecycle_state_to_business_license_tokens.php'))->up();
+        (require database_path('migrations/2026_12_10_000009_add_reference_slots_to_subscription_payments.php'))->up();
 
         Schema::create('app_remote_feature_flags', function (Blueprint $table): void {
             $table->id();
@@ -469,20 +471,52 @@ class SubscriptionLifecycleEngineTest extends TestCase
         );
         $this->assertSame($subscriptionStatusBeforeUnusedKey, $first['subscription']->fresh()->status);
 
-        $crossBusiness = $this->purchases->verifyAndActivatePrivatePlan(
-            $bizB->id,
-            $privatePlanB->id,
-            'su-1',
-            'BANK-PRIVATE-REF-1',
-            null,
-            'Allowed in a different business',
-            'private-ref-key-b',
-            $t0->addMinutes(5),
-        );
-        $this->assertSame(SubscriptionPayment::STATUS_VERIFIED, $crossBusiness['payment']->status);
-        $this->assertSame(1, SubscriptionPayment::where('business_id', $bizB->id)
-            ->where('payment_reference', 'BANK-PRIVATE-REF-1')
-            ->count());
+        try {
+            $this->purchases->verifyAndActivatePrivatePlan(
+                $bizB->id,
+                $privatePlanB->id,
+                'su-1',
+                'BANK-PRIVATE-REF-1',
+                null,
+                'Cross-business reuse must be rejected',
+                'private-ref-key-b',
+                $t0->addMinutes(5),
+            );
+            $this->fail('Expected DUPLICATE_PRIVATE_PAYMENT_REFERENCE across businesses.');
+        } catch (SubscriptionException $e) {
+            $this->assertSame('DUPLICATE_PRIVATE_PAYMENT_REFERENCE', $e->errorCode);
+            $this->assertSame(409, $e->statusCode);
+        }
+
+        $this->assertSame(0, SubscriptionPayment::where('business_id', $bizB->id)->count());
+
+        // Transition original private payment through REFUND_REQUESTED -> REFUND_PROCESSING -> REFUNDED
+        $this->lifecycle->cancelSubscription($bizA->id, (string) $first['subscription']->id, 'su-1', 'Cancelled for refund check', $t0->addMinutes(6));
+        $this->lifecycle->requestRefund($bizA->id, (string) $first['payment']->id, 'su-1', 'Refund requested', $t0->addMinutes(7));
+
+        foreach (['refund_requested', 'refund_processing', 'refunded'] as $step => $label) {
+            if ($label === 'refund_processing') {
+                $this->lifecycle->markRefundProcessing($bizA->id, (string) $first['payment']->id, 'SUPERUSER', 'su-1', 'MAN-RFND-1', 'Processing', $t0->addMinutes(8));
+            } elseif ($label === 'refunded') {
+                $this->lifecycle->confirmRefund($bizA->id, (string) $first['payment']->id, 'SUPERUSER', 'su-1', 'MAN-RFND-1', 'Confirmed', $t0->addMinutes(9));
+            }
+
+            try {
+                $this->purchases->verifyAndActivatePrivatePlan(
+                    $bizB->id,
+                    $privatePlanB->id,
+                    'su-1',
+                    'BANK-PRIVATE-REF-1',
+                    null,
+                    "Reuse during {$label}",
+                    "private-ref-reuse-{$step}",
+                    $t0->addMinutes(10 + $step),
+                );
+                $this->fail("Expected DUPLICATE_PRIVATE_PAYMENT_REFERENCE during {$label}.");
+            } catch (SubscriptionException $e) {
+                $this->assertSame('DUPLICATE_PRIVATE_PAYMENT_REFERENCE', $e->errorCode);
+            }
+        }
     }
 
     public function test_private_queue_resume_requires_exact_owner_pointer(): void
@@ -810,6 +844,65 @@ class SubscriptionLifecycleEngineTest extends TestCase
         ], $eventStatuses);
     }
 
+    public function test_refund_reference_uniqueness_and_conflict_rules(): void
+    {
+        $bizA = $this->createBusiness('biz-rfnd-a');
+        $bizB = $this->createBusiness('biz-rfnd-b');
+        $plan = $this->createPlan('p249_rfnd', 24900);
+        $t0 = CarbonImmutable::create(2026, 4, 2, 0, 0, 0, 'UTC');
+
+        $subA = $this->purchases->purchasePublicPlan($bizA->id, $plan->id, 'OWNER', 'owner-a', 'rzp_ok_rfnd_a', SubscriptionPayment::GATEWAY_RAZORPAY, 'rfnd-idem-a', $t0);
+        $payA = $subA['payment'];
+        $this->lifecycle->cancelSubscription($bizA->id, (string) $subA['subscription']->id, 'su-1', 'Cancel A', $t0->addMinutes(5));
+        $this->lifecycle->requestRefund($bizA->id, (string) $payA->id, 'su-1', 'Request A', $t0->addMinutes(6));
+        $confirmedA = $this->lifecycle->confirmRefund($bizA->id, (string) $payA->id, 'GATEWAY', 'razorpay', 'rfnd_shared_gw_1', 'Settled A', $t0->addMinutes(7));
+        $this->assertSame(SubscriptionPayment::STATUS_REFUNDED, $confirmedA->status);
+
+        // Same payment + same refund reference remains idempotent
+        $idempotentReplay = $this->lifecycle->confirmRefund($bizA->id, (string) $payA->id, 'GATEWAY', 'razorpay', 'rfnd_shared_gw_1', 'Replay A', $t0->addMinutes(8));
+        $this->assertSame((string) $payA->id, (string) $idempotentReplay->id);
+
+        // Same payment + conflicting refund reference is rejected
+        try {
+            $this->lifecycle->confirmRefund($bizA->id, (string) $payA->id, 'GATEWAY', 'razorpay', 'rfnd_different_gw_1', 'Conflict A', $t0->addMinutes(9));
+            $this->fail('Expected REFUND_REFERENCE_CONFLICT.');
+        } catch (SubscriptionException $e) {
+            $this->assertSame('REFUND_REFERENCE_CONFLICT', $e->errorCode);
+            $this->assertSame(409, $e->statusCode);
+        }
+
+        // Cross-business second RAZORPAY payment cannot reuse rfnd_shared_gw_1
+        $subB = $this->purchases->purchasePublicPlan($bizB->id, $plan->id, 'OWNER', 'owner-b', 'rzp_ok_rfnd_b', SubscriptionPayment::GATEWAY_RAZORPAY, 'rfnd-idem-b', $t0->addMinutes(10));
+        $payB = $subB['payment'];
+        $this->lifecycle->cancelSubscription($bizB->id, (string) $subB['subscription']->id, 'su-1', 'Cancel B', $t0->addMinutes(11));
+        $this->lifecycle->requestRefund($bizB->id, (string) $payB->id, 'su-1', 'Request B', $t0->addMinutes(12));
+
+        try {
+            $this->lifecycle->markRefundProcessing($bizB->id, (string) $payB->id, 'GATEWAY', 'razorpay', 'rfnd_shared_gw_1', 'Processing dup', $t0->addMinutes(13));
+            $this->fail('Expected DUPLICATE_REFUND_REFERENCE during markRefundProcessing.');
+        } catch (SubscriptionException $e) {
+            $this->assertSame('DUPLICATE_REFUND_REFERENCE', $e->errorCode);
+            $this->assertSame(409, $e->statusCode);
+        }
+
+        try {
+            $this->lifecycle->confirmRefund($bizB->id, (string) $payB->id, 'GATEWAY', 'razorpay', 'rfnd_shared_gw_1', 'Confirm dup', $t0->addMinutes(14));
+            $this->fail('Expected DUPLICATE_REFUND_REFERENCE during confirmRefund.');
+        } catch (SubscriptionException $e) {
+            $this->assertSame('DUPLICATE_REFUND_REFERENCE', $e->errorCode);
+            $this->assertSame(409, $e->statusCode);
+        }
+        $this->assertSame(SubscriptionPayment::STATUS_REFUND_REQUESTED, $payB->fresh()->status);
+
+        // Distinct gateway provider namespace (PAYTM) may still use its own refund reference independently
+        $subPaytm = $this->purchases->purchasePublicPlan($bizB->id, $plan->id, 'OWNER', 'owner-b', 'ptm_ok_rfnd_b', SubscriptionPayment::GATEWAY_PAYTM, 'rfnd-idem-ptm', $t0->addMinutes(15));
+        $payPaytm = $subPaytm['payment'];
+        $this->lifecycle->cancelSubscription($bizB->id, (string) $subPaytm['subscription']->id, 'su-1', 'Cancel Paytm', $t0->addMinutes(16));
+        $this->lifecycle->requestRefund($bizB->id, (string) $payPaytm->id, 'su-1', 'Request Paytm', $t0->addMinutes(17));
+        $confirmedPaytm = $this->lifecycle->confirmRefund($bizB->id, (string) $payPaytm->id, 'GATEWAY', 'paytm', 'rfnd_shared_gw_1', 'Settled Paytm', $t0->addMinutes(18));
+        $this->assertSame(SubscriptionPayment::STATUS_REFUNDED, $confirmedPaytm->status);
+    }
+
     public function test_concurrency_simulation_idempotency_and_mid_transaction_rollback(): void
     {
         $biz = $this->createBusiness('biz-conc');
@@ -966,5 +1059,102 @@ class SubscriptionLifecycleEngineTest extends TestCase
         $afterExp = $this->lifecycle->restoreSubscription($biz->id, 'admin-1', 'Hold lifted late', $t0->addSeconds(4000));
         $this->assertNull($afterExp);
         $this->assertSame(BusinessSubscription::STATUS_EXPIRED, $s2->fresh()->status);
+    }
+
+    public function test_reference_slots_track_status_transitions_reconciled_sentinel_provider_namespaces_and_db_constraints(): void
+    {
+        $bizA = $this->createBusiness('biz-slot-tx-a');
+        $bizB = $this->createBusiness('biz-slot-tx-b');
+        $plan = $this->createPlan('p_slots', 24900);
+        $t0 = CarbonImmutable::create(2026, 4, 3, 0, 0, 0, 'UTC');
+
+        // INITIATED -> FAILED leaves slots NULL so external ref does not collide
+        $init = $this->purchases->initiatePublicPurchase($bizA->id, $plan->id, 'OWNER', 'owner-a', SubscriptionPayment::GATEWAY_PAYTM, 'slot-init-1', 'shared_order_ref', null, $t0);
+        $this->assertNull($init->fresh()->verified_reference_slot);
+        $failed = $this->purchases->recordPaymentFailure($bizA->id, (string) $init->id, 'Timed out', 'GATEWAY', 'paytm', 'shared_order_ref', $t0->addMinute());
+        $this->assertNull($failed->fresh()->verified_reference_slot);
+        $this->assertNull($failed->fresh()->refund_reference_slot);
+
+        // RECONCILED_PAID sentinel leaves verified_reference_slot NULL across multiple businesses
+        $recPayA = $this->purchases->initiatePublicPurchase($bizA->id, $plan->id, 'OWNER', 'owner-a', SubscriptionPayment::GATEWAY_RAZORPAY, 'slot-rec-a', null, null, $t0->addMinutes(2));
+        $recPayB = $this->purchases->initiatePublicPurchase($bizB->id, $plan->id, 'OWNER', 'owner-b', SubscriptionPayment::GATEWAY_RAZORPAY, 'slot-rec-b', null, null, $t0->addMinutes(3));
+        $verRecA = $this->purchases->verifyPaymentAndCreateEntitlement($bizA->id, (string) $recPayA->id, 'SYSTEM', 'reconcile', 'RECONCILED_PAID', $t0->addMinutes(4));
+        $verRecB = $this->purchases->verifyPaymentAndCreateEntitlement($bizB->id, (string) $recPayB->id, 'SYSTEM', 'reconcile', 'RECONCILED_PAID', $t0->addMinutes(5));
+        $this->assertNull($verRecA['payment']->fresh()->verified_reference_slot);
+        $this->assertNull($verRecB['payment']->fresh()->verified_reference_slot);
+
+        // Provider namespace isolation allows PAYTM and RAZORPAY to reuse the same ref independently,
+        // and tracks verified_reference_slot & refund_reference_slot across D4 transitions.
+        $resPaytm = $this->purchases->purchasePublicPlan($bizA->id, $plan->id, 'OWNER', 'owner-a', 'gw_ns_ref_1', SubscriptionPayment::GATEWAY_PAYTM, 'slot-gw-ptm', $t0->addMinutes(6));
+        $resRzp = $this->purchases->purchasePublicPlan($bizB->id, $plan->id, 'OWNER', 'owner-b', 'gw_ns_ref_1', SubscriptionPayment::GATEWAY_RAZORPAY, 'slot-gw-rzp', $t0->addMinutes(7));
+
+        $paytm = $resPaytm['payment']->fresh();
+        $rzp = $resRzp['payment']->fresh();
+        $this->assertSame('PAYTM:gw_ns_ref_1', $paytm->verified_reference_slot);
+        $this->assertSame('RAZORPAY:gw_ns_ref_1', $rzp->verified_reference_slot);
+
+        $this->lifecycle->cancelSubscription($bizA->id, (string) $resPaytm['subscription']->id, 'su-1', 'Cancel for slot check', $t0->addMinutes(8));
+        $req = $this->lifecycle->requestRefund($bizA->id, (string) $paytm->id, 'su-1', 'Request refund', $t0->addMinutes(9));
+        $this->assertSame('PAYTM:gw_ns_ref_1', $req->verified_reference_slot);
+        $this->assertNull($req->refund_reference_slot);
+
+        $proc = $this->lifecycle->markRefundProcessing($bizA->id, (string) $paytm->id, 'GATEWAY', 'paytm', 'rfnd_slot_1', 'Processing', $t0->addMinutes(10));
+        $this->assertSame('PAYTM:gw_ns_ref_1', $proc->verified_reference_slot);
+        $this->assertSame('PAYTM:rfnd_slot_1', $proc->refund_reference_slot);
+
+        $conf = $this->lifecycle->confirmRefund($bizA->id, (string) $paytm->id, 'GATEWAY', 'paytm', 'rfnd_slot_1', 'Confirmed', $t0->addMinutes(11));
+        $this->assertSame('PAYTM:gw_ns_ref_1', $conf->verified_reference_slot);
+        $this->assertSame('PAYTM:rfnd_slot_1', $conf->refund_reference_slot);
+
+        // Verify raw DB unique constraints fire and map deterministically to 409 DUPLICATE_PAYMENT_REFERENCE / DUPLICATE_REFUND_REFERENCE
+        try {
+            DB::table('subscription_payments')->insert([
+                'id' => 'pay-db-dup-ver',
+                'business_id' => $bizB->id,
+                'plan_id' => $plan->id,
+                'payment_type' => SubscriptionPayment::TYPE_PUBLIC_PURCHASE,
+                'amount_paise' => 24900,
+                'currency' => 'INR',
+                'gateway_provider' => 'PAYTM',
+                'payment_reference' => 'gw_ns_ref_1',
+                'verified_reference_slot' => 'PAYTM:gw_ns_ref_1',
+                'idempotency_key' => 'slot-db-dup-1',
+                'status' => SubscriptionPayment::STATUS_VERIFIED,
+                'created_at' => $t0->format('Y-m-d H:i:s'),
+                'updated_at' => $t0->format('Y-m-d H:i:s'),
+            ]);
+            $this->fail('Expected QueryException on sp_verified_ref_slot_unique.');
+        } catch (QueryException $e) {
+            $mapped = SubscriptionPayment::mapUniqueConstraintException($e);
+            $this->assertNotNull($mapped);
+            $this->assertSame('DUPLICATE_PAYMENT_REFERENCE', $mapped->errorCode);
+            $this->assertSame(409, $mapped->statusCode);
+        }
+
+        try {
+            DB::table('subscription_payments')->insert([
+                'id' => 'pay-db-dup-rfnd',
+                'business_id' => $bizB->id,
+                'plan_id' => $plan->id,
+                'payment_type' => SubscriptionPayment::TYPE_PUBLIC_PURCHASE,
+                'amount_paise' => 24900,
+                'currency' => 'INR',
+                'gateway_provider' => 'PAYTM',
+                'payment_reference' => 'unique_ref_for_rfnd_test',
+                'verified_reference_slot' => 'PAYTM:unique_ref_for_rfnd_test',
+                'refund_reference' => 'rfnd_slot_1',
+                'refund_reference_slot' => 'PAYTM:rfnd_slot_1',
+                'idempotency_key' => 'slot-db-dup-2',
+                'status' => SubscriptionPayment::STATUS_REFUNDED,
+                'created_at' => $t0->format('Y-m-d H:i:s'),
+                'updated_at' => $t0->format('Y-m-d H:i:s'),
+            ]);
+            $this->fail('Expected QueryException on sp_refund_ref_slot_unique.');
+        } catch (QueryException $e) {
+            $mapped = SubscriptionPayment::mapUniqueConstraintException($e);
+            $this->assertNotNull($mapped);
+            $this->assertSame('DUPLICATE_REFUND_REFERENCE', $mapped->errorCode);
+            $this->assertSame(409, $mapped->statusCode);
+        }
     }
 }

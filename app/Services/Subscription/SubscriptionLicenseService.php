@@ -6,6 +6,7 @@ use App\Exceptions\SubscriptionException;
 use App\Models\BusinessLicenseToken;
 use App\Models\BusinessSubscription;
 use App\Models\LicenseSigningKey;
+use App\Models\Plan;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Str;
 
@@ -277,11 +278,21 @@ class SubscriptionLicenseService
 
         if (! $activeSub
             || ! $activeSub->isActive($nowUtc)
-            || $activeSub->expires_at === null
-            || (string) $currentToken->business_subscription_id !== (string) $activeSub->id
-            || $currentToken->subscription_expires_at === null
-            || $currentToken->subscription_expires_at->utc()->getTimestamp() !== $activeSub->expires_at->utc()->getTimestamp()) {
+            || (string) $currentToken->business_subscription_id !== (string) $activeSub->id) {
             return false;
+        }
+
+        $isPerpetual = $activeSub->isPerpetualSnapshot();
+        if ($isPerpetual) {
+            if ($activeSub->expires_at !== null || $currentToken->subscription_expires_at !== null) {
+                return false;
+            }
+        } else {
+            if ($activeSub->expires_at === null
+                || $currentToken->subscription_expires_at === null
+                || $currentToken->subscription_expires_at->utc()->getTimestamp() !== $activeSub->expires_at->utc()->getTimestamp()) {
+                return false;
+            }
         }
 
         if ($currentToken->offline_valid_until === null || ! $currentToken->offline_valid_until->gt($nowUtc)) {
@@ -303,13 +314,17 @@ class SubscriptionLicenseService
                 subscriptionId: (string) $activeSub->id,
                 subscriptionStatus: (string) $activeSub->status,
                 issuedAtUtc: (int) $decoded['issued_at'],
-                expiresAtUtc: $activeSub->expires_at->utc()->getTimestamp(),
+                expiresAtUtc: $isPerpetual ? null : $activeSub->expires_at->utc()->getTimestamp(),
                 serverTimeUtc: (int) $decoded['server_time'],
                 offlineVerificationTtlSeconds: (int) $decoded['offline_verification_ttl_seconds'],
                 tokenVersion: (int) $decoded['token_version'],
                 features: $resolved['features'] ?? [],
                 limits: $resolved['limits'] ?? [],
                 signingKeyId: (string) $activeKey->key_id,
+                schemaVersion: $isPerpetual
+                    ? LicensePayloadCanonicalizer::SCHEMA_VERSION_PERPETUAL
+                    : LicensePayloadCanonicalizer::SCHEMA_VERSION,
+                entitlementMode: $isPerpetual ? Plan::MODE_PERPETUAL : null,
             )
         );
 
@@ -352,7 +367,11 @@ class SubscriptionLicenseService
             ->lockForUpdate()
             ->first();
 
-        if (! $activeSub || ! $activeSub->isActive($nowUtc) || $activeSub->expires_at === null) {
+        $isPerpetual = $activeSub?->isPerpetualSnapshot() ?? false;
+        if (! $activeSub
+            || ! $activeSub->isActive($nowUtc)
+            || (! $isPerpetual && $activeSub->expires_at === null)
+            || ($isPerpetual && $activeSub->expires_at !== null)) {
             throw new SubscriptionException(
                 'Cannot issue license: subscription is not active or has expired.',
                 'SUBSCRIPTION_NOT_ELIGIBLE_FOR_LICENSE',
@@ -366,10 +385,12 @@ class SubscriptionLicenseService
         $signingKey = $signingMaterial['key'];
         $secretKeyBytes = $signingMaterial['secret_key_bytes'];
 
-        $subscriptionExpiresAt = $activeSub->expires_at->utc();
+        $subscriptionExpiresAt = $isPerpetual ? null : $activeSub->expires_at->utc();
         $ttlValidUntil = $nowUtc->addSeconds($ttlSeconds);
-        // Offline verification window can never exceed the underlying subscription expiry.
-        $offlineValidUntil = $ttlValidUntil->lt($subscriptionExpiresAt) ? $ttlValidUntil : $subscriptionExpiresAt;
+        // Offline verification window remains bounded by TTL (<= 72h) and never exceeds duration expiry when applicable.
+        $offlineValidUntil = ($subscriptionExpiresAt !== null && $subscriptionExpiresAt->lt($ttlValidUntil))
+            ? $subscriptionExpiresAt
+            : $ttlValidUntil;
 
         $maxVersion = (int) (BusinessLicenseToken::query()
             ->where('business_id', $businessId)
@@ -383,13 +404,17 @@ class SubscriptionLicenseService
             subscriptionId: (string) $activeSub->id,
             subscriptionStatus: (string) $activeSub->status,
             issuedAtUtc: $nowUtc->getTimestamp(),
-            expiresAtUtc: $subscriptionExpiresAt->getTimestamp(),
+            expiresAtUtc: $subscriptionExpiresAt?->getTimestamp(),
             serverTimeUtc: $nowUtc->getTimestamp(),
             offlineVerificationTtlSeconds: $ttlSeconds,
             tokenVersion: $nextVersion,
             features: $resolved['features'] ?? [],
             limits: $resolved['limits'] ?? [],
             signingKeyId: (string) $signingKey->key_id,
+            schemaVersion: $isPerpetual
+                ? LicensePayloadCanonicalizer::SCHEMA_VERSION_PERPETUAL
+                : LicensePayloadCanonicalizer::SCHEMA_VERSION,
+            entitlementMode: $isPerpetual ? Plan::MODE_PERPETUAL : null,
         );
 
         $canonicalBytes = $this->canonicalizer->encodeCanonical($payload);
@@ -477,7 +502,8 @@ class SubscriptionLicenseService
                 'payload_sha256' => $payloadSha256,
                 'offline_verification_ttl_seconds' => $ttlSeconds,
                 'offline_valid_until' => $offlineValidUntil->toIso8601String(),
-                'subscription_expires_at' => $subscriptionExpiresAt->toIso8601String(),
+                'subscription_expires_at' => $subscriptionExpiresAt?->toIso8601String(),
+                'entitlement_mode' => $activeSub->entitlementMode(),
                 'idempotency_key' => $idempotencyKey,
             ],
             occurredAtUtc: $nowUtc,

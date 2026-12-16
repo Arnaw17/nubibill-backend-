@@ -16,6 +16,10 @@ class Plan extends Model
 
     public const VISIBILITY_PRIVATE = 'PRIVATE';
 
+    public const MODE_DURATION = 'DURATION';
+
+    public const MODE_PERPETUAL = 'PERPETUAL';
+
     protected $table = 'plans';
 
     protected $fillable = [
@@ -23,6 +27,7 @@ class Plan extends Model
         'name',
         'description',
         'visibility',
+        'entitlement_mode',
         'target_business_id',
         'price_paise',
         'currency',
@@ -58,6 +63,18 @@ class Plan extends Model
     public function isPrivate(): bool
     {
         return strtoupper((string) $this->visibility) === self::VISIBILITY_PRIVATE;
+    }
+
+    public function entitlementMode(): string
+    {
+        $mode = strtoupper(trim((string) ($this->entitlement_mode ?? self::MODE_DURATION)));
+
+        return $mode === self::MODE_PERPETUAL ? self::MODE_PERPETUAL : self::MODE_DURATION;
+    }
+
+    public function isPerpetual(): bool
+    {
+        return $this->entitlementMode() === self::MODE_PERPETUAL;
     }
 
     public function scopePublicActive(Builder $query): Builder

@@ -471,6 +471,8 @@ class CustomerSubscriptionController extends Controller
             'plan_code' => $sub->plan_code_snapshot,
             'plan_name' => $sub->plan_name_snapshot,
             'visibility' => $sub->plan_visibility_snapshot,
+            'entitlement_mode' => $sub->entitlementMode(),
+            'is_perpetual' => $sub->isPerpetualSnapshot(),
             'plan_version' => (int) $sub->plan_version_snapshot,
             'price_paise' => (int) $sub->price_paise_snapshot,
             'currency' => $sub->currency_snapshot,
@@ -478,6 +480,7 @@ class CustomerSubscriptionController extends Controller
             'status' => $sub->status,
             'queue_sequence' => (int) $sub->queue_sequence,
             'eligible_for_customer_switch' => $sub->isPublicSnapshot()
+                && ! $sub->isPerpetualSnapshot()
                 && strtoupper((string) $sub->status) === BusinessSubscription::STATUS_UNUSED,
             'purchased_at' => $sub->purchased_at?->toIso8601String(),
             'activated_at' => $sub->activated_at?->toIso8601String(),
@@ -553,6 +556,7 @@ class CustomerSubscriptionController extends Controller
             'offline_verification_ttl_seconds' => (int) $token->verification_ttl_seconds,
             'issued_at' => $token->issued_at?->toIso8601String(),
             'expires_at' => $token->subscription_expires_at?->toIso8601String(),
+            'is_perpetual' => $token->subscription_expires_at === null,
             'offline_valid_until' => $token->offline_valid_until?->toIso8601String(),
             'is_revoked' => $token->isRevoked(),
             'lifecycle_state' => $token->lifecycleState(),

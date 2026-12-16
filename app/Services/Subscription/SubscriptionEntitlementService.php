@@ -122,12 +122,18 @@ class SubscriptionEntitlementService
             'business_id' => $businessId,
             'has_active_subscription' => $suspended === null && $active !== null && $active->isActive($nowUtc),
             'status' => $resolvedStatus,
+            'entitlement_mode' => ($suspended === null && $active !== null && $active->isActive($nowUtc))
+                ? $active->entitlementMode()
+                : null,
+            'is_perpetual' => $suspended === null && $active !== null && $active->isActive($nowUtc) && $active->isPerpetualSnapshot(),
             'evaluated_at_utc' => $nowUtc->toIso8601String(),
             'active_subscription' => $active ? [
                 'id' => (string) $active->id,
                 'plan_code' => $active->plan_code_snapshot,
                 'plan_name' => $active->plan_name_snapshot,
                 'visibility' => $active->plan_visibility_snapshot,
+                'entitlement_mode' => $active->entitlementMode(),
+                'is_perpetual' => $active->isPerpetualSnapshot(),
                 'queue_sequence' => (int) $active->queue_sequence,
                 'starts_at' => $active->starts_at?->toIso8601String(),
                 'expires_at' => $active->expires_at?->toIso8601String(),
@@ -136,6 +142,8 @@ class SubscriptionEntitlementService
                 'id' => (string) $suspended->id,
                 'plan_code' => $suspended->plan_code_snapshot,
                 'plan_name' => $suspended->plan_name_snapshot,
+                'entitlement_mode' => $suspended->entitlementMode(),
+                'is_perpetual' => $suspended->isPerpetualSnapshot(),
                 'reason' => $suspended->switch_reason,
                 'expires_at' => $suspended->expires_at?->toIso8601String(),
             ] : null,

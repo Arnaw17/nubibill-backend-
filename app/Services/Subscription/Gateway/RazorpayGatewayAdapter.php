@@ -2,6 +2,7 @@
 
 namespace App\Services\Subscription\Gateway;
 
+use App\Exceptions\SubscriptionException;
 use App\Models\PaymentGatewayConfig;
 use App\Models\SubscriptionPayment;
 use App\Models\SubscriptionPaymentAttempt;
@@ -21,16 +22,21 @@ class RazorpayGatewayAdapter implements PaymentGatewayInterface
         $cfg = (array) config('subscription.gateways.razorpay', []);
 
         return trim((string) ($cfg['key_id'] ?? '')) !== ''
-            && trim((string) ($cfg['key_secret'] ?? '')) !== '';
+            && trim((string) ($cfg['key_secret'] ?? '')) !== ''
+            && trim((string) ($cfg['webhook_secret'] ?? '')) !== '';
     }
 
     public function isIntegrationReady(): bool
     {
-        return true;
+        return $this->isConfigured();
     }
 
     public function readinessReason(): ?string
     {
+        if (! $this->isConfigured()) {
+            return 'Razorpay API key_id, key_secret, and webhook_secret must be configured.';
+        }
+
         return null;
     }
 
@@ -187,12 +193,22 @@ class RazorpayGatewayAdapter implements PaymentGatewayInterface
         $capturedItem = null;
         $pendingItem = null;
         $failedItem = null;
+        $ownershipMismatch = false;
 
         foreach ($json['items'] as $item) {
             if (! is_array($item)) {
                 continue;
             }
             if (isset($item['order_id']) && (string) $item['order_id'] !== (string) $attempt->external_order_id) {
+                continue;
+            }
+
+            $itemNotes = is_array($item['notes'] ?? null) ? $item['notes'] : [];
+            $notePaymentId = isset($itemNotes['subscription_payment_id'])
+                ? trim((string) $itemNotes['subscription_payment_id'])
+                : '';
+            if ($notePaymentId !== '' && $notePaymentId !== (string) $payment->id) {
+                $ownershipMismatch = true;
                 continue;
             }
 
@@ -220,14 +236,19 @@ class RazorpayGatewayAdapter implements PaymentGatewayInterface
                 );
             }
 
+            $capturedOrderId = isset($capturedItem['order_id']) && trim((string) $capturedItem['order_id']) !== ''
+                ? trim((string) $capturedItem['order_id'])
+                : null;
+            $capturedCurrency = isset($capturedItem['currency']) && is_string($capturedItem['currency']) && trim($capturedItem['currency']) !== ''
+                ? strtoupper(trim($capturedItem['currency']))
+                : null;
+
             return new GatewayStatusResult(
                 outcome: GatewayStatusResult::OUTCOME_PAID,
-                externalOrderId: (string) ($capturedItem['order_id'] ?? $attempt->external_order_id),
+                externalOrderId: $capturedOrderId,
                 externalTransactionId: $paymentId,
-                amountPaise: isset($capturedItem['amount']) ? (int) $capturedItem['amount'] : null,
-                currency: isset($capturedItem['currency'])
-                    ? strtoupper((string) $capturedItem['currency'])
-                    : (string) $payment->currency,
+                amountPaise: isset($capturedItem['amount']) && is_numeric($capturedItem['amount']) ? (int) $capturedItem['amount'] : null,
+                currency: $capturedCurrency,
                 rawResponse: $json,
             );
         }
@@ -267,6 +288,16 @@ class RazorpayGatewayAdapter implements PaymentGatewayInterface
                     : SubscriptionPaymentAttempt::FAILURE_GATEWAY_TECHNICAL_ERROR,
                 errorCode: $errorCode,
                 errorMessage: (string) ($failedItem['error_description'] ?? $failedItem['error_reason'] ?? 'Razorpay payment failed.'),
+                rawResponse: $json,
+            );
+        }
+
+        if ($ownershipMismatch) {
+            return new GatewayStatusResult(
+                outcome: GatewayStatusResult::OUTCOME_PENDING_UNKNOWN,
+                externalOrderId: $attempt->external_order_id,
+                errorCode: 'RAZORPAY_OWNERSHIP_MISMATCH',
+                errorMessage: 'Razorpay payment entity belongs to a different subscription payment.',
                 rawResponse: $json,
             );
         }
@@ -315,14 +346,38 @@ class RazorpayGatewayAdapter implements PaymentGatewayInterface
             default => GatewayWebhookEvent::STATUS_PENDING,
         };
 
-        $notes = is_array($paymentEntity['notes'] ?? null)
-            ? $paymentEntity['notes']
-            : (is_array($orderEntity['notes'] ?? null) ? $orderEntity['notes'] : []);
+        $paymentNotes = is_array($paymentEntity['notes'] ?? null) ? $paymentEntity['notes'] : [];
+        $orderNotes = is_array($orderEntity['notes'] ?? null) ? $orderEntity['notes'] : [];
+
+        $paymentLevelId = isset($paymentNotes['subscription_payment_id'])
+            ? trim((string) $paymentNotes['subscription_payment_id'])
+            : '';
+        $orderLevelId = isset($orderNotes['subscription_payment_id'])
+            ? trim((string) $orderNotes['subscription_payment_id'])
+            : '';
+
+        if ($paymentLevelId !== '' && $orderLevelId !== '' && $paymentLevelId !== $orderLevelId) {
+            throw new SubscriptionException(
+                'Webhook payment-level and order-level subscription_payment_id notes conflict.',
+                'WEBHOOK_OWNERSHIP_MISMATCH',
+                403
+            );
+        }
+
+        $resolvedPaymentId = $paymentLevelId !== ''
+            ? $paymentLevelId
+            : ($orderLevelId !== '' ? $orderLevelId : null);
 
         $errorReason = (string) ($paymentEntity['error_reason'] ?? $paymentEntity['error_description'] ?? '');
         $isDecline = str_contains(strtolower($errorReason), 'insufficient')
             || str_contains(strtolower($errorReason), 'declined')
             || str_contains(strtolower($errorReason), 'cancelled_by_user');
+
+        $rawAmount = $paymentEntity['amount'] ?? $orderEntity['amount'] ?? null;
+        $rawCurrency = $paymentEntity['currency'] ?? $orderEntity['currency'] ?? null;
+        $currency = is_string($rawCurrency) && trim($rawCurrency) !== ''
+            ? strtoupper(trim($rawCurrency))
+            : null;
 
         return new GatewayWebhookEvent(
             provider: $this->provider(),
@@ -331,13 +386,9 @@ class RazorpayGatewayAdapter implements PaymentGatewayInterface
                 ? (string) $paymentEntity['order_id']
                 : (isset($orderEntity['id']) ? (string) $orderEntity['id'] : null),
             externalTransactionId: isset($paymentEntity['id']) ? (string) $paymentEntity['id'] : null,
-            paymentId: isset($notes['subscription_payment_id']) ? (string) $notes['subscription_payment_id'] : null,
-            amountPaise: isset($paymentEntity['amount'])
-                ? (int) $paymentEntity['amount']
-                : (isset($orderEntity['amount']) ? (int) $orderEntity['amount'] : null),
-            currency: isset($paymentEntity['currency'])
-                ? strtoupper((string) $paymentEntity['currency'])
-                : (isset($orderEntity['currency']) ? strtoupper((string) $orderEntity['currency']) : 'INR'),
+            paymentId: $resolvedPaymentId,
+            amountPaise: is_numeric($rawAmount) ? (int) $rawAmount : null,
+            currency: $currency,
             failureClassification: $normalizedStatus === GatewayWebhookEvent::STATUS_FAILED
                 ? ($isDecline ? SubscriptionPaymentAttempt::FAILURE_CUSTOMER_DECLINED : SubscriptionPaymentAttempt::FAILURE_GATEWAY_TECHNICAL_ERROR)
                 : null,

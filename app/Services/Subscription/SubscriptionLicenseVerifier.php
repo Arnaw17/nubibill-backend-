@@ -6,6 +6,7 @@ use App\Exceptions\SubscriptionException;
 use App\Models\BusinessLicenseToken;
 use App\Models\BusinessSubscription;
 use App\Models\LicenseSigningKey;
+use App\Models\Plan;
 use Carbon\CarbonImmutable;
 
 /**
@@ -290,20 +291,25 @@ class SubscriptionLicenseVerifier
             );
         }
 
-        if ($decoded['issued_at'] > $decoded['expires_at']) {
-            throw new SubscriptionException(
-                'License timestamps are inconsistent.',
-                'INVALID_LICENSE_TIMESTAMPS',
-                422
-            );
-        }
+        $isPerpetualPayload = (int) ($decoded['schema_version'] ?? LicensePayloadCanonicalizer::SCHEMA_VERSION)
+            === LicensePayloadCanonicalizer::SCHEMA_VERSION_PERPETUAL;
 
-        if ($nowTs >= $decoded['expires_at']) {
-            throw new SubscriptionException(
-                'License subscription validity has expired.',
-                'LICENSE_EXPIRED',
-                403
-            );
+        if (! $isPerpetualPayload) {
+            if ($decoded['issued_at'] > $decoded['expires_at']) {
+                throw new SubscriptionException(
+                    'License timestamps are inconsistent.',
+                    'INVALID_LICENSE_TIMESTAMPS',
+                    422
+                );
+            }
+
+            if ($nowTs >= $decoded['expires_at']) {
+                throw new SubscriptionException(
+                    'License subscription validity has expired.',
+                    'LICENSE_EXPIRED',
+                    403
+                );
+            }
         }
 
         if ($decoded['offline_verification_ttl_seconds'] <= 0) {
@@ -323,10 +329,10 @@ class SubscriptionLicenseVerifier
         }
 
         if ($enforceOfflineWindow) {
-            $offlineDeadline = min(
-                $decoded['expires_at'],
-                $decoded['issued_at'] + $decoded['offline_verification_ttl_seconds']
-            );
+            $ttlDeadline = $decoded['issued_at'] + $decoded['offline_verification_ttl_seconds'];
+            $offlineDeadline = $isPerpetualPayload
+                ? $ttlDeadline
+                : min($decoded['expires_at'], $ttlDeadline);
             if ($nowTs >= $offlineDeadline) {
                 throw new SubscriptionException(
                     'Offline verification window has expired; server re-verification is required.',
@@ -343,6 +349,26 @@ class SubscriptionLicenseVerifier
             $subscriptionQuery->lockForUpdate();
         }
         $subscription = $subscriptionQuery->first();
+
+        if ($subscription) {
+            if ($isPerpetualPayload) {
+                if (! $subscription->isPerpetualSnapshot()
+                    || $subscription->expires_at !== null
+                    || $token->subscription_expires_at !== null) {
+                    throw new SubscriptionException(
+                        'Perpetual license payload metadata does not match the underlying entitlement.',
+                        'LICENSE_METADATA_MISMATCH',
+                        403
+                    );
+                }
+            } elseif ($subscription->isPerpetualSnapshot()) {
+                throw new SubscriptionException(
+                    'Duration license payload cannot be verified against a perpetual entitlement.',
+                    'LICENSE_METADATA_MISMATCH',
+                    403
+                );
+            }
+        }
 
         return [
             'payload' => $decoded,
@@ -383,8 +409,15 @@ class SubscriptionLicenseVerifier
 
         if (! $currentActive
             || (string) $currentActive->id === $tokenId
-            || (int) $currentActive->token_version <= (int) $presentedToken->token_version
-            || $currentActive->subscription_expires_at === null
+            || (int) $currentActive->token_version <= (int) $presentedToken->token_version) {
+            return null;
+        }
+
+        if ($activeSub->isPerpetualSnapshot()) {
+            if ($currentActive->subscription_expires_at !== null || $activeSub->expires_at !== null) {
+                return null;
+            }
+        } elseif ($currentActive->subscription_expires_at === null
             || $nowUtc->gte($currentActive->subscription_expires_at->utc())) {
             return null;
         }

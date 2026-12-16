@@ -2,6 +2,7 @@
 
 namespace App\Services\Subscription\Gateway;
 
+use App\Exceptions\SubscriptionException;
 use App\Models\PaymentGatewayConfig;
 use App\Models\SubscriptionPayment;
 use App\Models\SubscriptionPaymentAttempt;
@@ -136,12 +137,43 @@ class PaytmGatewayAdapter implements PaymentGatewayInterface
             default => GatewayWebhookEvent::STATUS_PENDING,
         };
 
-        $amountPaise = null;
-        if (isset($body['amount_paise'])) {
-            $amountPaise = (int) $body['amount_paise'];
-        } elseif (isset($body['txnAmount']) || isset($body['TXNAMOUNT'])) {
-            $amountPaise = (int) round(((float) ($body['txnAmount'] ?? $body['TXNAMOUNT'])) * 100);
+        // Note: `amount_paise` is an internal/custom compatibility field expressed directly in
+        // integer minor units (paise), whereas Paytm's standard provider fields `txnAmount` /
+        // `TXNAMOUNT` are expressed in major currency units (rupees/INR).
+        $customAmountPaise = isset($body['amount_paise']) && is_numeric($body['amount_paise'])
+            ? (int) $body['amount_paise']
+            : null;
+
+        $lowerStandardPaise = isset($body['txnAmount']) && is_numeric($body['txnAmount'])
+            ? (int) round(((float) $body['txnAmount']) * 100)
+            : null;
+        $upperStandardPaise = isset($body['TXNAMOUNT']) && is_numeric($body['TXNAMOUNT'])
+            ? (int) round(((float) $body['TXNAMOUNT']) * 100)
+            : null;
+
+        if ($lowerStandardPaise !== null && $upperStandardPaise !== null && $lowerStandardPaise !== $upperStandardPaise) {
+            throw new SubscriptionException(
+                'Webhook Paytm txnAmount and TXNAMOUNT values conflict.',
+                'WEBHOOK_AMOUNT_MISMATCH',
+                422
+            );
         }
+
+        $standardAmountPaise = $lowerStandardPaise ?? $upperStandardPaise;
+        if ($customAmountPaise !== null && $standardAmountPaise !== null && $customAmountPaise !== $standardAmountPaise) {
+            throw new SubscriptionException(
+                'Webhook custom amount_paise conflicts with standard Paytm txnAmount/TXNAMOUNT.',
+                'WEBHOOK_AMOUNT_MISMATCH',
+                422
+            );
+        }
+
+        $amountPaise = $standardAmountPaise ?? $customAmountPaise;
+
+        $rawCurrency = $body['currency'] ?? $body['CURRENCY'] ?? null;
+        $currency = is_string($rawCurrency) && trim($rawCurrency) !== ''
+            ? strtoupper(trim($rawCurrency))
+            : null;
 
         $resultCode = (string) ($body['resultCode'] ?? $body['RESPCODE'] ?? '');
         $isDecline = in_array($resultCode, ['227', '401', '402', '810'], true);
@@ -153,7 +185,7 @@ class PaytmGatewayAdapter implements PaymentGatewayInterface
             externalTransactionId: isset($body['txnId']) ? (string) $body['txnId'] : (isset($body['TXNID']) ? (string) $body['TXNID'] : null),
             paymentId: isset($body['subscription_payment_id']) ? (string) $body['subscription_payment_id'] : null,
             amountPaise: $amountPaise,
-            currency: isset($body['currency']) ? strtoupper((string) $body['currency']) : 'INR',
+            currency: $currency,
             failureClassification: $normalizedStatus === GatewayWebhookEvent::STATUS_FAILED
                 ? ($isDecline ? SubscriptionPaymentAttempt::FAILURE_CUSTOMER_DECLINED : SubscriptionPaymentAttempt::FAILURE_GATEWAY_TECHNICAL_ERROR)
                 : null,

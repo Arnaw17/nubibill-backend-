@@ -41,6 +41,10 @@ class SubscriptionDatabaseFoundationTest extends TestCase
 
     private object $ambiguousSupersessionCorrectionMigration;
 
+    private object $referenceSlotsMigration;
+
+    private object $perpetualModeMigration;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -55,6 +59,8 @@ class SubscriptionDatabaseFoundationTest extends TestCase
         $this->lifecycleStateMigration = require database_path('migrations/2026_12_10_000006_add_lifecycle_state_to_business_license_tokens.php');
         $this->lifecycleBackfillCorrectionMigration = require database_path('migrations/2026_12_10_000007_correct_historical_license_lifecycle_states.php');
         $this->ambiguousSupersessionCorrectionMigration = require database_path('migrations/2026_12_10_000008_correct_ambiguous_historical_supersession.php');
+        $this->referenceSlotsMigration = require database_path('migrations/2026_12_10_000009_add_reference_slots_to_subscription_payments.php');
+        $this->perpetualModeMigration = require database_path('migrations/2026_12_10_000010_add_perpetual_entitlement_mode_to_plans_and_subscriptions.php');
 
         $this->runSubscriptionMigrationsUp();
     }
@@ -68,10 +74,14 @@ class SubscriptionDatabaseFoundationTest extends TestCase
         $this->lifecycleStateMigration->up();
         $this->lifecycleBackfillCorrectionMigration->up();
         $this->ambiguousSupersessionCorrectionMigration->up();
+        $this->referenceSlotsMigration->up();
+        $this->perpetualModeMigration->up();
     }
 
     private function runSubscriptionMigrationsDown(): void
     {
+        $this->perpetualModeMigration->down();
+        $this->referenceSlotsMigration->down();
         $this->ambiguousSupersessionCorrectionMigration->down();
         $this->lifecycleBackfillCorrectionMigration->down();
         $this->lifecycleStateMigration->down();
@@ -276,6 +286,12 @@ class SubscriptionDatabaseFoundationTest extends TestCase
         $this->assertContains('businesses', $subFks);
         $this->assertContains('plans', $subFks);
         $this->assertContains('business_subscriptions', $subFks);
+
+        $paymentIndexes = collect(Schema::getIndexes('subscription_payments'))->pluck('name')->all();
+        $this->assertContains('sp_verified_ref_slot_unique', $paymentIndexes);
+        $this->assertContains('sp_refund_ref_slot_unique', $paymentIndexes);
+        $this->assertTrue(Schema::hasColumn('plans', 'entitlement_mode'));
+        $this->assertTrue(Schema::hasColumn('business_subscriptions', 'entitlement_mode_snapshot'));
 
         $paymentFks = collect(Schema::getForeignKeys('subscription_payments'))
             ->pluck('foreign_table')
@@ -1315,5 +1331,177 @@ class SubscriptionDatabaseFoundationTest extends TestCase
         $this->assertSame(BusinessLicenseToken::STATE_EXPIRED, $expired->fresh()->lifecycleState());
         $this->assertSame(BusinessLicenseToken::STATE_REVOKED, $crossBusinessSuperseded->fresh()->lifecycleState());
         $this->assertNull($crossBusinessSuperseded->fresh()->superseded_by_token_id);
+    }
+
+    public function test_payment_reference_slot_backfill_aborts_on_collisions_and_backfills_safely(): void
+    {
+        $this->referenceSlotsMigration->down();
+        $this->assertFalse(Schema::hasColumn('subscription_payments', 'verified_reference_slot'));
+        $this->assertFalse(Schema::hasColumn('subscription_payments', 'refund_reference_slot'));
+
+        $bizA = $this->createBusiness('biz-slot-mig-a');
+        $bizB = $this->createBusiness('biz-slot-mig-b');
+        $plan = $this->createPlan(['code' => 'plan_slot_mig']);
+        $now = CarbonImmutable::now('UTC')->format('Y-m-d H:i:s');
+
+        // Insert pre-migration rows directly via DB::table
+        DB::table('subscription_payments')->insert([
+            [
+                'id' => 'pay-col-1',
+                'business_id' => $bizA->id,
+                'plan_id' => $plan->id,
+                'payment_type' => SubscriptionPayment::TYPE_PRIVATE_MANUAL,
+                'amount_paise' => 10000,
+                'currency' => 'INR',
+                'gateway_provider' => 'SUPERUSER_MANUAL',
+                'payment_reference' => 'UTR-COLLIDE-1',
+                'idempotency_key' => 'mig-k-1',
+                'status' => SubscriptionPayment::STATUS_VERIFIED,
+                'refund_reference' => null,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ],
+            [
+                'id' => 'pay-col-2',
+                'business_id' => $bizB->id,
+                'plan_id' => $plan->id,
+                'payment_type' => SubscriptionPayment::TYPE_PRIVATE_MANUAL,
+                'amount_paise' => 10000,
+                'currency' => 'INR',
+                'gateway_provider' => 'SUPERUSER_MANUAL',
+                'payment_reference' => 'UTR-COLLIDE-1',
+                'idempotency_key' => 'mig-k-2',
+                'status' => SubscriptionPayment::STATUS_REFUND_REQUESTED,
+                'refund_reference' => null,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ],
+        ]);
+
+        try {
+            $this->referenceSlotsMigration->up();
+            $this->fail('Expected RuntimeException on verified payment reference collision.');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('verified_reference_slot collision', $e->getMessage());
+            $this->assertStringContainsString('pay-col-1', $e->getMessage());
+            $this->assertStringContainsString('pay-col-2', $e->getMessage());
+        }
+        $this->assertFalse(Schema::hasColumn('subscription_payments', 'verified_reference_slot'));
+        $this->assertSame(2, DB::table('subscription_payments')->count());
+
+        // Fix pay-col-2 to use distinct payment_reference, then introduce a refund_reference collision
+        DB::table('subscription_payments')->where('id', 'pay-col-2')->update([
+            'payment_reference' => 'UTR-DISTINCT-2',
+            'status' => SubscriptionPayment::STATUS_REFUND_PROCESSING,
+            'refund_reference' => 'RFND-COLLIDE-1',
+        ]);
+        DB::table('subscription_payments')->insert([
+            [
+                'id' => 'pay-col-3',
+                'business_id' => $bizB->id,
+                'plan_id' => $plan->id,
+                'payment_type' => SubscriptionPayment::TYPE_PUBLIC_PURCHASE,
+                'amount_paise' => 10000,
+                'currency' => 'INR',
+                'gateway_provider' => 'SUPERUSER_MANUAL',
+                'payment_reference' => 'UTR-DISTINCT-3',
+                'idempotency_key' => 'mig-k-3',
+                'status' => SubscriptionPayment::STATUS_REFUNDED,
+                'refund_reference' => 'RFND-COLLIDE-1',
+                'created_at' => $now,
+                'updated_at' => $now,
+            ],
+        ]);
+
+        try {
+            $this->referenceSlotsMigration->up();
+            $this->fail('Expected RuntimeException on refund reference collision.');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('refund_reference_slot collision', $e->getMessage());
+            $this->assertStringContainsString('pay-col-2', $e->getMessage());
+            $this->assertStringContainsString('pay-col-3', $e->getMessage());
+        }
+        $this->assertFalse(Schema::hasColumn('subscription_payments', 'refund_reference_slot'));
+
+        // Resolve refund collision and add non-reserving edge-case rows (INITIATED, FAILED, RECONCILED_PAID, REFUND_REQUESTED, cross-provider)
+        DB::table('subscription_payments')->where('id', 'pay-col-3')->update([
+            'gateway_provider' => 'PAYTM',
+            'refund_reference' => 'RFND-COLLIDE-1',
+        ]);
+        DB::table('subscription_payments')->insert([
+            [
+                'id' => 'pay-init-1',
+                'business_id' => $bizA->id,
+                'plan_id' => $plan->id,
+                'payment_type' => SubscriptionPayment::TYPE_PUBLIC_PURCHASE,
+                'amount_paise' => 10000,
+                'currency' => 'INR',
+                'gateway_provider' => 'SUPERUSER_MANUAL',
+                'payment_reference' => 'UTR-COLLIDE-1',
+                'idempotency_key' => 'mig-k-4',
+                'status' => SubscriptionPayment::STATUS_INITIATED,
+                'refund_reference' => null,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ],
+            [
+                'id' => 'pay-rec-1',
+                'business_id' => $bizA->id,
+                'plan_id' => $plan->id,
+                'payment_type' => SubscriptionPayment::TYPE_PUBLIC_PURCHASE,
+                'amount_paise' => 10000,
+                'currency' => 'INR',
+                'gateway_provider' => 'RAZORPAY',
+                'payment_reference' => 'RECONCILED_PAID',
+                'idempotency_key' => 'mig-k-5',
+                'status' => SubscriptionPayment::STATUS_VERIFIED,
+                'refund_reference' => null,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ],
+            [
+                'id' => 'pay-rec-2',
+                'business_id' => $bizB->id,
+                'plan_id' => $plan->id,
+                'payment_type' => SubscriptionPayment::TYPE_PUBLIC_PURCHASE,
+                'amount_paise' => 10000,
+                'currency' => 'INR',
+                'gateway_provider' => 'RAZORPAY',
+                'payment_reference' => 'RECONCILED_PAID',
+                'idempotency_key' => 'mig-k-6',
+                'status' => SubscriptionPayment::STATUS_VERIFIED,
+                'refund_reference' => null,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ],
+            [
+                'id' => 'pay-req-1',
+                'business_id' => $bizA->id,
+                'plan_id' => $plan->id,
+                'payment_type' => SubscriptionPayment::TYPE_PUBLIC_PURCHASE,
+                'amount_paise' => 10000,
+                'currency' => 'INR',
+                'gateway_provider' => 'PAYTM',
+                'payment_reference' => 'PTM-REQ-1',
+                'idempotency_key' => 'mig-k-7',
+                'status' => SubscriptionPayment::STATUS_REFUND_REQUESTED,
+                'refund_reference' => 'RFND-PENDING-IGNORE',
+                'created_at' => $now,
+                'updated_at' => $now,
+            ],
+        ]);
+
+        $this->referenceSlotsMigration->up();
+
+        $this->assertTrue(Schema::hasColumns('subscription_payments', ['verified_reference_slot', 'refund_reference_slot']));
+        $this->assertSame('SUPERUSER_MANUAL:UTR-COLLIDE-1', DB::table('subscription_payments')->where('id', 'pay-col-1')->value('verified_reference_slot'));
+        $this->assertSame('RFND-COLLIDE-1', DB::table('subscription_payments')->where('id', 'pay-col-2')->value('refund_reference'));
+        $this->assertSame('SUPERUSER_MANUAL:RFND-COLLIDE-1', DB::table('subscription_payments')->where('id', 'pay-col-2')->value('refund_reference_slot'));
+        $this->assertSame('PAYTM:RFND-COLLIDE-1', DB::table('subscription_payments')->where('id', 'pay-col-3')->value('refund_reference_slot'));
+        $this->assertNull(DB::table('subscription_payments')->where('id', 'pay-init-1')->value('verified_reference_slot'));
+        $this->assertNull(DB::table('subscription_payments')->where('id', 'pay-rec-1')->value('verified_reference_slot'));
+        $this->assertNull(DB::table('subscription_payments')->where('id', 'pay-rec-2')->value('verified_reference_slot'));
+        $this->assertSame('PAYTM:PTM-REQ-1', DB::table('subscription_payments')->where('id', 'pay-req-1')->value('verified_reference_slot'));
+        $this->assertNull(DB::table('subscription_payments')->where('id', 'pay-req-1')->value('refund_reference_slot'));
     }
 }

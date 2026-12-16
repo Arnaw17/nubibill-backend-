@@ -306,6 +306,88 @@ class SuperUserSubscriptionController extends Controller
         ], 'Private business plan created.', 201);
     }
 
+    public function storePerpetualPlan(Request $request): JsonResponse
+    {
+        $adminId = (string) $request->user()->id;
+        $validated = $request->validate([
+            'target_business_id' => ['required', 'string', 'max:100'],
+            'code' => ['required', 'string', 'max:64', 'unique:plans,code'],
+            'name' => ['required', 'string', 'max:120'],
+            'description' => ['nullable', 'string', 'max:1000'],
+            'price_paise' => ['required', 'integer', 'min:0'],
+            'currency' => ['nullable', 'string', 'size:3'],
+            'features' => ['required', 'array'],
+            'limits' => ['nullable', 'array'],
+            'assign_immediately' => ['nullable', 'boolean'],
+            'reason' => ['nullable', 'string', 'max:255'],
+            'idempotency_key' => ['nullable', 'string', 'max:100'],
+        ]);
+
+        ['features' => $normalizedFeatures, 'limits' => $normalizedLimits] = $this->validatePlanFeaturesAndLimits(
+            request: $request,
+            isUpdate: false,
+        );
+
+        $businessExists = Business::query()
+            ->where('id', (string) $validated['target_business_id'])
+            ->where('is_deleted', 0)
+            ->exists();
+
+        if (! $businessExists) {
+            return ApiResponse::error('Target business not found.', 404, null, 'BUSINESS_NOT_FOUND');
+        }
+
+        $plan = DB::transaction(function () use ($validated, $normalizedFeatures, $normalizedLimits, $adminId): Plan {
+            $attributes = [
+                'code' => trim((string) $validated['code']),
+                'name' => trim((string) $validated['name']),
+                'description' => $validated['description'] ?? null,
+                'visibility' => Plan::VISIBILITY_PRIVATE,
+                'target_business_id' => (string) $validated['target_business_id'],
+                'price_paise' => (int) $validated['price_paise'],
+                'currency' => strtoupper((string) ($validated['currency'] ?? 'INR')),
+                'duration_seconds' => 0,
+                'plan_version' => 1,
+                'requires_payment_verification' => true,
+                'is_active' => true,
+                'sort_order' => 100,
+                'created_by' => $adminId,
+                'updated_by' => $adminId,
+            ];
+            if (Schema::hasColumn('plans', 'entitlement_mode')) {
+                $attributes['entitlement_mode'] = Plan::MODE_PERPETUAL;
+            }
+
+            $plan = Plan::create($attributes);
+
+            $this->syncPlanFeaturesAndLimits($plan, $normalizedFeatures, $normalizedLimits);
+            $this->recordGlobalAudit($adminId, 'subscription_plans', (string) $plan->id, 'PERPETUAL_PLAN_CREATED', null, [
+                'code' => $plan->code,
+                'entitlement_mode' => Plan::MODE_PERPETUAL,
+                'target_business_id' => $plan->target_business_id,
+                'price_paise' => (int) $plan->price_paise,
+            ]);
+
+            return $plan->fresh(['features', 'limits']);
+        }, 3);
+
+        $assignment = null;
+        if ((bool) ($validated['assign_immediately'] ?? false)) {
+            $assignment = $this->purchases->assignPerpetualPlan(
+                businessId: (string) $validated['target_business_id'],
+                planId: (int) $plan->id,
+                adminActorId: $adminId,
+                reason: $validated['reason'] ?? 'Enterprise perpetual licence assigned upon creation',
+                idempotencyKey: $validated['idempotency_key'] ?? null,
+            );
+        }
+
+        return ApiResponse::success([
+            'plan' => $this->serializePlan($plan),
+            'assigned_subscription' => $assignment,
+        ], 'Enterprise perpetual licence plan created.', 201);
+    }
+
     public function businessOverview(string $businessId): JsonResponse
     {
         $this->assertBusinessExists($businessId);
@@ -359,6 +441,71 @@ class SuperUserSubscriptionController extends Controller
         );
 
         return ApiResponse::success(['subscription' => $sub], 'Private plan assigned to business.', 201);
+    }
+
+    public function assignPerpetualLicense(Request $request, string $businessId): JsonResponse
+    {
+        $validated = $request->validate([
+            'plan_id' => ['required', 'integer', 'min:1'],
+            'reason' => ['nullable', 'string', 'max:255'],
+            'idempotency_key' => ['nullable', 'string', 'max:100'],
+        ]);
+
+        $sub = $this->purchases->assignPerpetualPlan(
+            businessId: $businessId,
+            planId: (int) $validated['plan_id'],
+            adminActorId: (string) $request->user()->id,
+            reason: $validated['reason'] ?? null,
+            idempotencyKey: $validated['idempotency_key'] ?? null,
+        );
+
+        return ApiResponse::success(['subscription' => $sub], 'Enterprise perpetual licence assigned awaiting payment verification.', 201);
+    }
+
+    public function verifyPerpetualPayment(Request $request, string $businessId, string $subscriptionId): JsonResponse
+    {
+        $validated = $request->validate([
+            'payment_reference' => ['required', 'string', 'max:150'],
+            'reason' => ['nullable', 'string', 'max:255'],
+            'idempotency_key' => ['nullable', 'string', 'max:100'],
+        ]);
+
+        $sub = BusinessSubscription::query()
+            ->where('id', $subscriptionId)
+            ->where('business_id', $businessId)
+            ->first();
+
+        if (! $sub || ! $sub->isPerpetualSnapshot()) {
+            return ApiResponse::error('Enterprise perpetual licence was not found for this business.', 404, null, 'PERPETUAL_LICENSE_NOT_FOUND');
+        }
+
+        $result = $this->purchases->verifyAndActivatePerpetualLicense(
+            businessId: $businessId,
+            planId: (int) $sub->plan_id,
+            adminActorId: (string) $request->user()->id,
+            paymentReference: (string) $validated['payment_reference'],
+            perpetualSubscriptionId: $subscriptionId,
+            reason: $validated['reason'] ?? null,
+            idempotencyKey: $validated['idempotency_key'] ?? null,
+        );
+
+        return ApiResponse::success($result, 'Enterprise perpetual licence payment verified and entitlement processed.');
+    }
+
+    public function revokePerpetualLicense(Request $request, string $businessId, string $subscriptionId): JsonResponse
+    {
+        $validated = $request->validate([
+            'reason' => ['required', 'string', 'max:255'],
+        ]);
+
+        $sub = $this->lifecycle->revokePerpetualLicense(
+            businessId: $businessId,
+            subscriptionId: $subscriptionId,
+            adminActorId: (string) $request->user()->id,
+            reason: (string) $validated['reason'],
+        );
+
+        return ApiResponse::success(['subscription' => $sub], 'Enterprise perpetual licence revoked; issued tokens invalidated.');
     }
 
     public function activatePrivateSubscription(Request $request, string $businessId, string $subscriptionId): JsonResponse
@@ -577,8 +724,11 @@ class SuperUserSubscriptionController extends Controller
             return ApiResponse::error('Payment record not found.', 404, null, 'PAYMENT_NOT_FOUND');
         }
 
-        if ($payment->payment_type === SubscriptionPayment::TYPE_PRIVATE_MANUAL
-            || ($payment->subscription && $payment->subscription->isPrivateSnapshot())) {
+        if (in_array((string) $payment->payment_type, [
+            SubscriptionPayment::TYPE_PRIVATE_MANUAL,
+            SubscriptionPayment::TYPE_ENTERPRISE_PERPETUAL,
+        ], true)
+            || ($payment->subscription && ($payment->subscription->isPrivateSnapshot() || $payment->subscription->isPerpetualSnapshot()))) {
             $result = $this->purchases->verifyAndActivatePrivatePlan(
                 businessId: (string) $payment->business_id,
                 planId: (int) $payment->plan_id,
@@ -606,7 +756,7 @@ class SuperUserSubscriptionController extends Controller
         $duplicateRef = SubscriptionPayment::query()
             ->where('gateway_provider', $payment->gateway_provider)
             ->where('payment_reference', $reference)
-            ->where('status', SubscriptionPayment::STATUS_VERIFIED)
+            ->whereIn('status', SubscriptionPayment::VERIFIED_REFERENCE_ACTIVE_STATUSES)
             ->where('id', '!=', (string) $payment->id)
             ->exists();
 
@@ -1128,6 +1278,8 @@ class SuperUserSubscriptionController extends Controller
             'name' => $plan->name,
             'description' => $plan->description,
             'visibility' => $plan->visibility,
+            'entitlement_mode' => $plan->entitlementMode(),
+            'is_perpetual' => $plan->isPerpetual(),
             'target_business_id' => $plan->target_business_id,
             'price_paise' => (int) $plan->price_paise,
             'currency' => $plan->currency,
@@ -1172,6 +1324,7 @@ class SuperUserSubscriptionController extends Controller
             'offline_verification_ttl_seconds' => (int) $token->verification_ttl_seconds,
             'issued_at' => $token->issued_at?->toIso8601String(),
             'expires_at' => $token->subscription_expires_at?->toIso8601String(),
+            'is_perpetual' => $token->subscription_expires_at === null,
             'offline_valid_until' => $token->offline_valid_until?->toIso8601String(),
             'is_revoked' => $token->isRevoked(),
             'lifecycle_state' => $token->lifecycleState(),

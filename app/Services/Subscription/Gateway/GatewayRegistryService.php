@@ -55,7 +55,7 @@ class GatewayRegistryService
             $result[] = [
                 'provider' => $cfg['provider'],
                 'display_name' => $cfg['display_name'],
-                'is_enabled' => (bool) $cfg['is_enabled'] && $adapter->isIntegrationReady(),
+                'is_enabled' => (bool) $cfg['is_enabled'] && $adapter->isConfigured() && $adapter->isIntegrationReady(),
                 'configured_enabled' => (bool) $cfg['is_enabled'],
                 'priority' => (int) $cfg['priority'],
                 'mode' => (string) $cfg['mode'],
@@ -83,7 +83,7 @@ class GatewayRegistryService
         $enabled = [];
         foreach ($this->loadMergedConfigs() as $cfg) {
             $adapter = $this->adapterFor($cfg['provider']);
-            if ($cfg['is_enabled'] && $adapter->isIntegrationReady()) {
+            if ($cfg['is_enabled'] && $adapter->isConfigured() && $adapter->isIntegrationReady()) {
                 $enabled[] = $cfg['provider'];
             }
         }
@@ -140,9 +140,9 @@ class GatewayRegistryService
 
             if (array_key_exists('is_enabled', $attributes)) {
                 $requestedEnabled = (bool) $attributes['is_enabled'];
-                if ($requestedEnabled && ! $adapter->isIntegrationReady()) {
+                if ($requestedEnabled && (! $adapter->isConfigured() || ! $adapter->isIntegrationReady())) {
                     throw new SubscriptionException(
-                        "Gateway '{$normalized}' cannot be enabled because it is not integration-ready: ".($adapter->readinessReason() ?? 'unverified protocol.'),
+                        "Gateway '{$normalized}' cannot be enabled because it is not integration-ready: ".($adapter->readinessReason() ?? 'required credentials or protocol verification missing.'),
                         'GATEWAY_INTEGRATION_NOT_READY',
                         422
                     );
@@ -188,7 +188,7 @@ class GatewayRegistryService
             return [
                 'provider' => $row->provider,
                 'display_name' => $row->display_name,
-                'is_enabled' => (bool) $row->is_enabled && $adapter->isIntegrationReady(),
+                'is_enabled' => (bool) $row->is_enabled && $adapter->isConfigured() && $adapter->isIntegrationReady(),
                 'priority' => (int) $row->priority,
                 'mode' => (string) $row->mode,
                 'credentials_configured' => $adapter->isConfigured(),

@@ -57,6 +57,7 @@ class BusinessSubscription extends Model
         'plan_code_snapshot',
         'plan_name_snapshot',
         'plan_visibility_snapshot',
+        'entitlement_mode_snapshot',
         'target_business_id_snapshot',
         'plan_version_snapshot',
         'price_paise_snapshot',
@@ -145,6 +146,18 @@ class BusinessSubscription extends Model
     public function isPrivateSnapshot(): bool
     {
         return strtoupper((string) $this->plan_visibility_snapshot) === Plan::VISIBILITY_PRIVATE;
+    }
+
+    public function entitlementMode(): string
+    {
+        $mode = strtoupper(trim((string) ($this->entitlement_mode_snapshot ?? Plan::MODE_DURATION)));
+
+        return $mode === Plan::MODE_PERPETUAL ? Plan::MODE_PERPETUAL : Plan::MODE_DURATION;
+    }
+
+    public function isPerpetualSnapshot(): bool
+    {
+        return $this->entitlementMode() === Plan::MODE_PERPETUAL;
     }
 
     public function scopeForBusiness(Builder $query, string $businessId): Builder

@@ -119,6 +119,7 @@ class SubscriptionApiAuthorizationTest extends TestCase
             $table->id();
             $table->string('feature_key')->unique();
             $table->string('feature_name');
+            $table->text('description')->nullable();
             $table->string('category')->default('MODULE');
             $table->boolean('is_enabled')->default(true);
             $table->string('target_business_id')->nullable();
@@ -527,6 +528,95 @@ class SubscriptionApiAuthorizationTest extends TestCase
         $this->patchJson('/api/v1/admin/users/NONEXISTENT/status', ['status' => 'ACTIVE'])->assertStatus(404);
         $this->assertNotEmpty($publicPlan->id);
         $this->assertNotEmpty($owner->id);
+    }
+
+    public function test_ordinary_admin_is_blocked_from_global_feature_flags_and_kill_switch_while_platform_superuser_retains_access(): void
+    {
+        $ordinaryAdmin = $this->createUser('ORD-FLAG-ADMIN', 'ADMIN');
+        $owner = $this->createUser('OWNER-FLAG', 'OWNER');
+        $superUser = $this->createUser('SU-FLAG', 'SUPER_USER');
+        $superAdmin = $this->createUser('SA-FLAG', 'SUPER_ADMIN');
+        $developer = $this->createUser('DEV-FLAG', 'DEVELOPER');
+
+        DB::table('app_remote_feature_flags')->insert([
+            'feature_key' => 'pos.basic',
+            'feature_name' => 'POS Basic',
+            'description' => 'Core billing access',
+            'category' => 'MODULE',
+            'is_enabled' => true,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        // Unauthenticated requests are rejected
+        $this->postJson('/api/v1/superuser/feature-flags/toggle', [
+            'feature_key' => 'pos.basic',
+            'is_enabled' => false,
+        ])->assertStatus(401);
+
+        // Non-platform roles (OWNER and ordinary ADMIN) must be rejected server-side with 403 FORBIDDEN
+        foreach ([$owner, $ordinaryAdmin] as $unauthorizedActor) {
+            Sanctum::actingAs($unauthorizedActor);
+
+            $this->getJson('/api/v1/superuser/feature-flags')->assertStatus(403)->assertJsonPath('code', 'FORBIDDEN');
+            $this->postJson('/api/v1/superuser/feature-flags/toggle', [
+                'feature_key' => 'pos.basic',
+                'is_enabled' => false,
+                'disabled_reason' => 'Unauthorized kill attempt',
+            ])->assertStatus(403)->assertJsonPath('code', 'FORBIDDEN');
+            $this->postJson('/api/v1/superuser/feature-flags', [
+                'feature_key' => 'pos.basic',
+                'feature_name' => 'Tampered',
+                'is_enabled' => false,
+            ])->assertStatus(403)->assertJsonPath('code', 'FORBIDDEN');
+
+            $this->getJson('/api/v1/superuser/user-overrides')->assertStatus(403)->assertJsonPath('code', 'FORBIDDEN');
+            $this->postJson('/api/v1/superuser/user-overrides/toggle', [
+                'user_id' => $owner->id,
+                'feature_key' => 'pos.basic',
+                'is_enabled' => false,
+            ])->assertStatus(403)->assertJsonPath('code', 'FORBIDDEN');
+            $this->deleteJson('/api/v1/superuser/user-overrides', [
+                'user_id' => $owner->id,
+                'feature_key' => 'pos.basic',
+            ])->assertStatus(403)->assertJsonPath('code', 'FORBIDDEN');
+        }
+
+        // Flag state must remain untouched
+        $this->assertTrue((bool) DB::table('app_remote_feature_flags')->where('feature_key', 'pos.basic')->value('is_enabled'));
+
+        // Legitimate platform SuperUser roles (SUPER_USER, SUPER_ADMIN, DEVELOPER) retain full access
+        foreach ([$superUser, $superAdmin, $developer] as $platformActor) {
+            Sanctum::actingAs($platformActor);
+
+            $this->getJson('/api/v1/superuser/feature-flags')->assertStatus(200);
+            $this->postJson('/api/v1/superuser/feature-flags/toggle', [
+                'feature_key' => 'pos.basic',
+                'is_enabled' => false,
+                'disabled_reason' => 'Authorized platform kill-switch check',
+            ])->assertStatus(200)->assertJsonPath('data.is_enabled', false);
+
+            $this->assertFalse((bool) DB::table('app_remote_feature_flags')->where('feature_key', 'pos.basic')->value('is_enabled'));
+
+            $this->postJson('/api/v1/superuser/feature-flags', [
+                'feature_key' => 'pos.basic',
+                'feature_name' => 'POS Basic',
+                'is_enabled' => true,
+            ])->assertStatus(200);
+
+            $this->assertTrue((bool) DB::table('app_remote_feature_flags')->where('feature_key', 'pos.basic')->value('is_enabled'));
+
+            $this->postJson('/api/v1/superuser/user-overrides/toggle', [
+                'user_id' => $owner->id,
+                'feature_key' => 'pos.basic',
+                'is_enabled' => true,
+            ])->assertStatus(200);
+            $this->getJson('/api/v1/superuser/user-overrides')->assertStatus(200);
+            $this->deleteJson('/api/v1/superuser/user-overrides', [
+                'user_id' => $owner->id,
+                'feature_key' => 'pos.basic',
+            ])->assertStatus(200);
+        }
     }
 
     public function test_superuser_returns_404_for_missing_business_and_blocks_arbitrary_manual_public_verification(): void
