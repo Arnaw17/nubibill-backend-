@@ -25,9 +25,11 @@ use App\Services\Subscription\Gateway\SubscriptionGatewayOrchestrator;
 use App\Services\Subscription\SubscriptionPurchaseService;
 use Illuminate\Database\QueryException;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Testing\TestResponse;
 use Laravel\Sanctum\Sanctum;
 use paytm\paytmchecksum\PaytmChecksum;
 use Tests\TestCase;
@@ -776,7 +778,7 @@ class SubscriptionGatewayAndWebhookTest extends TestCase
         ];
     }
 
-    private function postSignedPaytmWebhook(array $payload, array $extraHeaders = []): \Illuminate\Testing\TestResponse
+    private function postSignedPaytmWebhook(array $payload, array $extraHeaders = []): TestResponse
     {
         $raw = json_encode($payload, JSON_THROW_ON_ERROR);
 
@@ -786,7 +788,7 @@ class SubscriptionGatewayAndWebhookTest extends TestCase
         ], $extraHeaders), $raw);
     }
 
-    private function postSignedRazorpayWebhook(array $payload, array $extraHeaders = []): \Illuminate\Testing\TestResponse
+    private function postSignedRazorpayWebhook(array $payload, array $extraHeaders = []): TestResponse
     {
         $raw = json_encode($payload, JSON_THROW_ON_ERROR);
 
@@ -1949,7 +1951,7 @@ class SubscriptionGatewayAndWebhookTest extends TestCase
         // Attempt #1 (PAYTM) outage -> fallback Attempt #2 (RAZORPAY) times out (HTTP ConnectionException)
         $this->freshHttpFake([
             'https://api.razorpay.com/v1/orders' => function () {
-                throw new \Illuminate\Http\Client\ConnectionException('Razorpay connect timeout');
+                throw new ConnectionException('Razorpay connect timeout');
             },
         ]);
 
@@ -2780,5 +2782,67 @@ class SubscriptionGatewayAndWebhookTest extends TestCase
         ], []);
         $this->assertNull($standardCallback->gatewayEventId);
         $this->assertNull($standardCallback->eventIdSource);
+    }
+
+    public function test_razorpay_purchase_returns_signed_checkout_url_and_complete_verifies_hmac_and_reconciles(): void
+    {
+        $this->freshHttpFake([
+            'https://api.razorpay.com/v1/orders' => Http::response(['id' => 'order_RZP_WEB_1', 'status' => 'created'], 200),
+            'https://api.razorpay.com/v1/orders/order_RZP_WEB_1/payments' => Http::response([
+                'items' => [[
+                    'id' => 'pay_RZP_WEB_1',
+                    'order_id' => 'order_RZP_WEB_1',
+                    'status' => 'captured',
+                    'amount' => (int) $this->plan->price_paise,
+                    'currency' => (string) $this->plan->currency,
+                ]],
+            ], 200),
+        ]);
+
+        Sanctum::actingAs($this->owner);
+        $res = $this->postJson('/api/v1/subscriptions/purchases', [
+            'business_id' => 'BIZ-GW',
+            'plan_id' => $this->plan->id,
+            'idempotency_key' => 'idem-rzp-web-1',
+        ])->assertStatus(201);
+
+        $paymentId = (string) $res->json('data.payment.id');
+        $checkoutUrl = (string) $res->json('data.checkout.checkout_url');
+        $this->assertNotEmpty($checkoutUrl);
+        $this->assertStringContainsString("/checkout/subscriptions/{$paymentId}", $checkoutUrl);
+        $this->assertStringContainsString('signature=', $checkoutUrl);
+
+        // Unsigned request must be rejected (403)
+        $this->get("/checkout/subscriptions/{$paymentId}")->assertStatus(403);
+
+        // Signed request renders Razorpay checkout page with order_id and signed completeUrl
+        $page = $this->get($checkoutUrl)->assertStatus(200);
+        $page->assertSee('order_RZP_WEB_1', false);
+        $page->assertSee('rzp_key_1', false);
+
+        // Extract completeUrl from rendered form action
+        $html = $page->getContent();
+        preg_match('/action="([^"]+)"/', $html, $matches);
+        $this->assertNotEmpty($matches[1] ?? '');
+        $completeUrl = html_entity_decode($matches[1], ENT_QUOTES);
+
+        // Invalid signature does NOT reconcile or create subscription
+        $this->post($completeUrl, [
+            'razorpay_payment_id' => 'pay_RZP_WEB_1',
+            'razorpay_order_id' => 'order_RZP_WEB_1',
+            'razorpay_signature' => 'invalid_sig',
+        ])->assertStatus(200)->assertSee('Invalid Razorpay payment signature');
+        $this->assertSame(0, BusinessSubscription::where('business_id', 'BIZ-GW')->count());
+
+        // Valid HMAC signature reconciles with Razorpay and creates subscription
+        $validSig = hash_hmac('sha256', 'order_RZP_WEB_1|pay_RZP_WEB_1', 'rzp_sec_1');
+        $this->post($completeUrl, [
+            'razorpay_payment_id' => 'pay_RZP_WEB_1',
+            'razorpay_order_id' => 'order_RZP_WEB_1',
+            'razorpay_signature' => $validSig,
+        ])->assertStatus(200)->assertSee('Payment verified');
+
+        $this->assertSame(1, BusinessSubscription::where('business_id', 'BIZ-GW')->count());
+        $this->assertSame(SubscriptionPayment::STATUS_VERIFIED, SubscriptionPayment::findOrFail($paymentId)->status);
     }
 }
