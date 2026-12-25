@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
 use App\Models\User;
+use App\Services\SuperUserAlertService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -299,6 +300,8 @@ class ComplaintController extends Controller
         ];
 
         DB::table('user_complaints')->insert($data);
+
+        app(SuperUserAlertService::class)->sendNewComplaintAlert($data, $user);
 
         $data['timeline'] = $initialTimeline;
         unset($systemLogs['_attachment_storage_path'], $systemLogs['_attachment_disk']);

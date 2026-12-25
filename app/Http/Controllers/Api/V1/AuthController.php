@@ -8,7 +8,6 @@ use App\Http\Requests\Auth\RegisterRequest;
 use App\Http\Requests\Auth\ResendOtpRequest;
 use App\Http\Requests\Auth\VerifyOtpRequest;
 use App\Http\Responses\ApiResponse;
-use App\Mail\NewOwnerApprovalAlertMail;
 use App\Mail\SendOtpMail;
 use App\Models\EmailOtp;
 use App\Models\TermsAndCondition;
@@ -16,6 +15,7 @@ use App\Models\User;
 use App\Models\UserDocument;
 use App\Services\EmployeePermissionService;
 use App\Services\PasswordSecurityService;
+use App\Services\SuperUserAlertService;
 use App\Services\TurnstileService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -318,73 +318,10 @@ class AuthController extends Controller
         });
 
         if ($alertUser instanceof User) {
-            $this->dispatchNewOwnerApprovalAlert($alertUser);
+            app(SuperUserAlertService::class)->sendNewOwnerApprovalAlert($alertUser);
         }
 
         return $response;
-    }
-
-    /**
-     * Send an email alert to SuperUsers/Admins when an INACTIVE applicant verifies their email.
-     */
-    private function dispatchNewOwnerApprovalAlert(User $user): void
-    {
-        if (! filter_var(config('security.notifications.superuser_registration_alert_enabled', true), FILTER_VALIDATE_BOOLEAN)) {
-            return;
-        }
-
-        $recipients = $this->resolveSuperUserAlertRecipients();
-        if ($recipients === []) {
-            return;
-        }
-
-        try {
-            $mailable = new NewOwnerApprovalAlertMail(
-                applicantName: (string) ($user->name ?? 'Applicant'),
-                applicantEmail: (string) $user->email,
-                applicantPhone: $user->phone ? (string) $user->phone : null,
-                registeredAt: $user->created_at?->toIso8601String(),
-                verifiedAt: $user->email_verified_at?->toIso8601String(),
-            );
-
-            Mail::to($recipients)->send($mailable);
-        } catch (\Throwable $e) {
-            Log::warning("SMTP delivery failure for SuperUser approval alert for [{$user->email}]: ".$e->getMessage());
-        }
-    }
-
-    /**
-     * Resolve alert recipient emails from config or active SuperUser/Admin accounts.
-     *
-     * @return list<string>
-     */
-    private function resolveSuperUserAlertRecipients(): array
-    {
-        $configured = config('security.notifications.superuser_alert_emails', []);
-        $rawConfigured = is_array($configured)
-            ? $configured
-            : explode(',', (string) $configured);
-
-        $configuredEmails = array_values(array_unique(array_filter(array_map(
-            static fn ($email): string => strtolower(trim((string) $email)),
-            $rawConfigured
-        ), static fn (string $email): bool => $email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL) !== false)));
-
-        if ($configuredEmails !== []) {
-            return $configuredEmails;
-        }
-
-        return User::query()
-            ->whereRaw('UPPER(status) = ?', ['ACTIVE'])
-            ->whereRaw('UPPER(role) IN (?, ?, ?)', ['SUPER_ADMIN', 'SUPER_USER', 'ADMIN'])
-            ->where('is_deleted', false)
-            ->whereNotNull('email')
-            ->pluck('email')
-            ->map(static fn ($email): string => strtolower(trim((string) $email)))
-            ->filter(static fn (string $email): bool => $email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL) !== false)
-            ->unique()
-            ->values()
-            ->all();
     }
 
     /**
