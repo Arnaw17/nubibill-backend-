@@ -203,7 +203,7 @@ class PasswordSecurityHardeningTest extends TestCase
             'password_confirmation' => $longPassword,
             'terms_accepted' => true,
             'terms_version' => '1.0',
-            'aadhaar_file' => UploadedFile::fake()->image('aadhaar.jpg'),
+            'voter_file' => UploadedFile::fake()->image('voter.jpg'),
             'pan_file' => UploadedFile::fake()->image('pan.jpg'),
         ]);
 

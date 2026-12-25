@@ -20,6 +20,7 @@ use App\Http\Controllers\Api\V1\FinancialTransactionController;
 use App\Http\Controllers\Api\V1\HistoricalDataController;
 use App\Http\Controllers\Api\V1\InventoryController;
 use App\Http\Controllers\Api\V1\InvoiceController;
+use App\Http\Controllers\Api\V1\NotificationController;
 use App\Http\Controllers\Api\V1\OtaUpdateController;
 use App\Http\Controllers\Api\V1\PaymentWebhookController;
 use App\Http\Controllers\Api\V1\PayrollController;
@@ -147,6 +148,14 @@ Route::prefix('v1')->group(function () {
         // Firebase Cloud Messaging (FCM) Device Token Registration
         Route::post('/fcm/token', [FcmTokenController::class, 'store']);
         Route::delete('/fcm/token', [FcmTokenController::class, 'destroy']);
+
+        // In-App Notification Center (accessible on Desktop, Web & Mobile even if subscription expired)
+        Route::prefix('notifications')->group(function () {
+            Route::get('/', [NotificationController::class, 'index']);
+            Route::get('/unread-count', [NotificationController::class, 'unreadCount']);
+            Route::post('/read-all', [NotificationController::class, 'markAllRead']);
+            Route::post('/{id}/read', [NotificationController::class, 'markRead']);
+        });
 
         // Customer Subscription, Queue, Payment & Offline License APIs (always accessible even when expired)
         Route::prefix('subscriptions')->group(function () {

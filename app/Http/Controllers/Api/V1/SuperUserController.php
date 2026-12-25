@@ -6,7 +6,9 @@ use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
 use App\Jobs\SendFcmNotificationJob;
 use App\Models\User;
+use App\Models\UserDeviceToken;
 use App\Services\FcmService;
+use App\Services\InAppNotificationService;
 use App\Services\MasterDataAuditService;
 use App\Services\SuperUserBusinessSearchService;
 use Carbon\Carbon;
@@ -980,7 +982,7 @@ class SuperUserController extends Controller
      * Dispatch a push notification from the Super User control center to a user,
      * business, device token, or FCM topic.
      */
-    public function sendNotification(Request $request, FcmService $fcmService): JsonResponse
+    public function sendNotification(Request $request, FcmService $fcmService, ?InAppNotificationService $inAppService = null): JsonResponse
     {
         $validated = $request->validate([
             'user_id' => 'nullable|string',
@@ -989,6 +991,8 @@ class SuperUserController extends Controller
             'topic' => 'nullable|string|max:128',
             'title' => 'required|string|max:255',
             'body' => 'required|string|max:1000',
+            'category' => 'nullable|string|max:40',
+            'type' => 'nullable|string|max:80',
             'data' => 'nullable|array',
         ]);
 
@@ -1007,8 +1011,26 @@ class SuperUserController extends Controller
         }
 
         try {
+            $inApp = $inAppService ?? app(InAppNotificationService::class);
             $data = $validated['data'] ?? [];
+            if (! empty($validated['category']) && empty($data['category'])) {
+                $data['category'] = strtoupper(trim((string) $validated['category']));
+            }
+            if (! empty($validated['type']) && empty($data['type'])) {
+                $data['type'] = trim((string) $validated['type']);
+            }
+            $category = ! empty($data['category']) ? (string) $data['category'] : null;
+
+            $inAppSaved = 0;
             if (! empty($validated['device_token'])) {
+                $tokenUserIds = UserDeviceToken::query()
+                    ->where('token', $validated['device_token'])
+                    ->pluck('user_id')
+                    ->map(static fn ($id): string => (string) $id)
+                    ->all();
+                if ($tokenUserIds !== []) {
+                    $inAppSaved = $inApp->notifyUsers($tokenUserIds, $validated['title'], $validated['body'], $data, null, $category);
+                }
                 $details = $fcmService->sendToTokens(
                     [$validated['device_token']],
                     $validated['title'],
@@ -1016,6 +1038,14 @@ class SuperUserController extends Controller
                     $data
                 );
             } elseif (! empty($validated['user_id'])) {
+                $inAppSaved = $inApp->notifyUsers(
+                    [(string) $validated['user_id']],
+                    $validated['title'],
+                    $validated['body'],
+                    $data,
+                    null,
+                    $category
+                );
                 $details = $fcmService->sendToUser(
                     $validated['user_id'],
                     $validated['title'],
@@ -1023,6 +1053,13 @@ class SuperUserController extends Controller
                     $data
                 );
             } elseif (! empty($validated['business_id'])) {
+                $inAppSaved = $inApp->notifyBusiness(
+                    (string) $validated['business_id'],
+                    $validated['title'],
+                    $validated['body'],
+                    $data,
+                    $category
+                );
                 $details = $fcmService->sendToBusiness(
                     $validated['business_id'],
                     $validated['title'],
@@ -1030,6 +1067,12 @@ class SuperUserController extends Controller
                     $data
                 );
             } else {
+                $inAppSaved = $inApp->notifyAllUsers(
+                    $validated['title'],
+                    $validated['body'],
+                    $data,
+                    $category ?? 'BROADCAST'
+                );
                 $details = $fcmService->sendToTopic(
                     $validated['topic'],
                     $validated['title'],
@@ -1038,7 +1081,9 @@ class SuperUserController extends Controller
                 );
             }
 
-            return ApiResponse::success($details, 'Push notification processed.');
+            $details['in_app_saved'] = $inAppSaved;
+
+            return ApiResponse::success($details, 'Push & in-app notification processed.');
         } catch (\Throwable $e) {
             return ApiResponse::error(
                 'Failed to send push notification: '.$e->getMessage(),

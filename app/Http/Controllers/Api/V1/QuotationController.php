@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Jobs\SendFcmNotificationJob;
 use App\Services\EmployeePermissionService;
 use App\Services\InvoiceCreationService;
 use Illuminate\Http\JsonResponse;
@@ -506,6 +507,24 @@ class QuotationController extends Controller
                 'payload' => json_encode($payload),
             ]);
 
+            $qtnNo = (string) ($row->quotation_number ?? $row->id);
+            SendFcmNotificationJob::dispatch(
+                null,
+                null,
+                'Quotation Converted to Invoice',
+                "Quotation {$qtnNo} converted to invoice {$invoiceResult['invoiceNumber']}.",
+                [
+                    'target_screen' => 'invoice',
+                    'type' => 'quotation_finalized',
+                    'quotation_id' => (string) $row->id,
+                    'quotation_number' => $qtnNo,
+                    'invoice_id' => (string) $invoiceResult['invoiceId'],
+                    'invoice_number' => (string) $invoiceResult['invoiceNumber'],
+                    'business_id' => (string) $row->business_id,
+                ],
+                (string) $row->business_id
+            );
+
             return ApiResponse::success([
                 'invoiceId' => $invoiceResult['invoiceId'],
                 'invoiceNumber' => $invoiceResult['invoiceNumber'],
@@ -559,6 +578,22 @@ class QuotationController extends Controller
             'updated_at' => now(),
             'payload' => json_encode($payload),
         ]);
+
+        $qtnNo = (string) ($row->quotation_number ?? $row->id);
+        SendFcmNotificationJob::dispatch(
+            null,
+            null,
+            'Quotation Cancelled',
+            "Quotation {$qtnNo} was cancelled. Reason: {$fields['cancelReason']}.",
+            [
+                'target_screen' => 'sales',
+                'type' => 'quotation_cancelled',
+                'quotation_id' => (string) $row->id,
+                'quotation_number' => $qtnNo,
+                'business_id' => (string) $row->business_id,
+            ],
+            (string) $row->business_id
+        );
 
         return ApiResponse::success(null, 'Quotation cancelled successfully.');
     }

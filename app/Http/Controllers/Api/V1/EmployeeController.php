@@ -4,10 +4,12 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Jobs\SendFcmNotificationJob;
 use App\Models\User;
 use App\Services\EmployeePermissionService;
 use App\Services\PasswordSecurityService;
 use App\Services\Subscription\SubscriptionLimitEnforcer;
+use App\Services\Subscription\SubscriptionUpgradeAdvisorService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -472,6 +474,35 @@ class EmployeeController extends Controller
                 ]),
             ]);
         });
+
+        $primaryBusinessId = (string) ($businessIds[0] ?? '');
+        if ($primaryBusinessId !== '') {
+            if ($loginEnabled) {
+                SendFcmNotificationJob::dispatch(
+                    null,
+                    null,
+                    'New Staff Login Created',
+                    "Login access was created for {$name} ({$email}) by {$user->name}.",
+                    [
+                        'target_screen' => 'staff',
+                        'category' => 'SECURITY',
+                        'type' => 'staff_account_created',
+                        'employee_id' => $employeeId,
+                        'business_id' => $primaryBusinessId,
+                    ],
+                    $primaryBusinessId
+                );
+            }
+
+            try {
+                app(SubscriptionUpgradeAdvisorService::class)->evaluateAndNotify(
+                    $primaryBusinessId,
+                    ['max_staff_users']
+                );
+            } catch (\Throwable) {
+                // Non-critical usage advisory.
+            }
+        }
 
         return ApiResponse::success($fields, "Employee '{$name}' created successfully.", 201);
     }

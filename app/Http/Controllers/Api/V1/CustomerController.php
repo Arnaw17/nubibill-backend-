@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Http\Responses\ApiResponse;
+use App\Jobs\SendFcmNotificationJob;
 use App\Services\ApiIdempotencyService;
 use App\Services\IdempotencyAbortResponseException;
 use Illuminate\Http\JsonResponse;
@@ -998,6 +999,26 @@ class CustomerController extends Controller
                 'ledgerId' => $ledgerId,
             ];
         });
+
+        if ($businessId !== '') {
+            $custName = (string) ($cFields['name'] ?? $customerRow->name ?? 'Customer');
+            $amtRupees = number_format($amountPaise / 100, 2);
+            $staffName = $user ? ($user->name ?: $user->email) : 'Staff';
+            SendFcmNotificationJob::dispatch(
+                null,
+                null,
+                'Customer Khata Payment Received',
+                "Received INR {$amtRupees} ({$paymentMode}) from {$custName}, recorded by {$staffName}.",
+                [
+                    'target_screen' => 'customers',
+                    'type' => 'khata_payment_received',
+                    'customer_id' => (string) $id,
+                    'business_id' => $businessId,
+                    'amount_paise' => (string) $amountPaise,
+                ],
+                $businessId
+            );
+        }
 
         return ApiResponse::success($result, 'Payment recorded and ledger updated successfully.');
     }

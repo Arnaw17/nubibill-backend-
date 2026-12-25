@@ -25,6 +25,7 @@ use App\Services\Subscription\SubscriptionEntitlementService;
 use App\Services\Subscription\SubscriptionLedgerService;
 use App\Services\Subscription\SubscriptionLicenseService;
 use App\Services\Subscription\SubscriptionLifecycleService;
+use App\Services\Subscription\SubscriptionNotificationService;
 use App\Services\Subscription\SubscriptionPurchaseService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -574,6 +575,16 @@ class SuperUserSubscriptionController extends Controller
             idempotencyKey: $validated['idempotency_key'] ?? null,
         );
 
+        if (isset($result['subscription']) && $result['subscription'] instanceof BusinessSubscription) {
+            try {
+                app(SubscriptionNotificationService::class)->notifySubscriptionActivated(
+                    $result['subscription'],
+                    'Enterprise perpetual licence payment verified'
+                );
+            } catch (\Throwable) {
+            }
+        }
+
         return ApiResponse::success($result, 'Enterprise perpetual licence payment verified and entitlement processed.');
     }
 
@@ -606,6 +617,11 @@ class SuperUserSubscriptionController extends Controller
             reason: $validated['reason'] ?? null,
         );
 
+        try {
+            app(SubscriptionNotificationService::class)->notifySubscriptionActivated($sub, 'Private plan activated by SuperUser');
+        } catch (\Throwable) {
+        }
+
         return ApiResponse::success(['subscription' => $sub], 'Private subscription processed.');
     }
 
@@ -622,6 +638,16 @@ class SuperUserSubscriptionController extends Controller
             reason: (string) $validated['reason'],
         );
 
+        try {
+            app(SubscriptionNotificationService::class)->notifySubscriptionStatusChanged(
+                $sub,
+                'subscription_cancelled',
+                'Subscription Cancelled',
+                "Your {$sub->plan_name_snapshot} subscription was cancelled. Reason: {$validated['reason']}"
+            );
+        } catch (\Throwable) {
+        }
+
         return ApiResponse::success(['subscription' => $sub], 'Subscription cancelled; active licenses invalidated.');
     }
 
@@ -637,6 +663,16 @@ class SuperUserSubscriptionController extends Controller
             reason: (string) $validated['reason'],
         );
 
+        try {
+            app(SubscriptionNotificationService::class)->notifySubscriptionStatusChanged(
+                $sub,
+                'subscription_suspended',
+                'Subscription Suspended',
+                "Access for {$sub->plan_name_snapshot} has been suspended: {$validated['reason']}"
+            );
+        } catch (\Throwable) {
+        }
+
         return ApiResponse::success(['subscription' => $sub], 'Business subscription suspended and licenses invalidated.');
     }
 
@@ -651,6 +687,16 @@ class SuperUserSubscriptionController extends Controller
             adminActorId: (string) $request->user()->id,
             reason: (string) $validated['reason'],
         );
+
+        try {
+            app(SubscriptionNotificationService::class)->notifySubscriptionStatusChanged(
+                $sub,
+                'subscription_restored',
+                'Subscription Restored',
+                "Your {$sub->plan_name_snapshot} subscription has been restored."
+            );
+        } catch (\Throwable) {
+        }
 
         return ApiResponse::success([
             'subscription' => $sub,
@@ -875,6 +921,16 @@ class SuperUserSubscriptionController extends Controller
             paymentReference: $reference,
         );
 
+        if (isset($result['subscription']) && $result['subscription'] instanceof BusinessSubscription) {
+            try {
+                app(SubscriptionNotificationService::class)->notifySubscriptionActivated(
+                    $result['subscription'],
+                    'Payment verified by SuperUser'
+                );
+            } catch (\Throwable) {
+            }
+        }
+
         return ApiResponse::success($result, 'Manual payment override verified with audit trail.');
     }
 
@@ -904,6 +960,16 @@ class SuperUserSubscriptionController extends Controller
             reason: $validated['reason'] ?? null,
             idempotencyKey: $validated['idempotency_key'] ?? null,
         );
+
+        if (isset($result['subscription']) && $result['subscription'] instanceof BusinessSubscription) {
+            try {
+                app(SubscriptionNotificationService::class)->notifySubscriptionActivated(
+                    $result['subscription'],
+                    'Private plan payment verified'
+                );
+            } catch (\Throwable) {
+            }
+        }
 
         return ApiResponse::success($result, 'Private plan payment verified and activation processed.');
     }

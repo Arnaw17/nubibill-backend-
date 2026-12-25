@@ -9,6 +9,7 @@ use App\Services\EmployeePermissionService;
 use App\Services\InventoryStockService;
 use App\Services\InvoiceCreationService;
 use App\Services\Subscription\SubscriptionLimitEnforcer;
+use App\Services\Subscription\SubscriptionUpgradeAdvisorService;
 use App\Services\UnitConversionService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -523,6 +524,15 @@ class InvoiceController extends Controller
                     (string) $validated['business_id']
                 );
             }
+        }
+
+        try {
+            app(SubscriptionUpgradeAdvisorService::class)->evaluateAndNotify(
+                (string) $validated['business_id'],
+                ['max_monthly_bills']
+            );
+        } catch (\Throwable) {
+            // Usage-based upgrade notifications must never fail invoice creation.
         }
 
         return ApiResponse::success($result, 'Sales invoice created successfully.', 201);

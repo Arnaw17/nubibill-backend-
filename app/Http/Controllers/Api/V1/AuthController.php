@@ -8,6 +8,7 @@ use App\Http\Requests\Auth\RegisterRequest;
 use App\Http\Requests\Auth\ResendOtpRequest;
 use App\Http\Requests\Auth\VerifyOtpRequest;
 use App\Http\Responses\ApiResponse;
+use App\Jobs\SendFcmNotificationJob;
 use App\Mail\SendOtpMail;
 use App\Models\EmailOtp;
 use App\Models\TermsAndCondition;
@@ -112,16 +113,18 @@ class AuthController extends Controller
             $user->terms_accepted_at = now();
             $user->save();
 
-            // Store Aadhaar Document
-            $aadhaarPath = $request->file('aadhaar_file')->store('documents', 'private');
-            UserDocument::create([
-                'user_id' => $user->id,
-                'type' => 'AADHAAR',
-                'file_path' => $aadhaarPath,
-                'status' => 'PENDING',
-            ]);
+            // Store Aadhaar Document (Optional)
+            if ($request->hasFile('aadhaar_file')) {
+                $aadhaarPath = $request->file('aadhaar_file')->store('documents', 'private');
+                UserDocument::create([
+                    'user_id' => $user->id,
+                    'type' => 'AADHAAR',
+                    'file_path' => $aadhaarPath,
+                    'status' => 'PENDING',
+                ]);
+            }
 
-            // Store PAN Document
+            // Store PAN Document (Mandatory)
             $panPath = $request->file('pan_file')->store('documents', 'private');
             UserDocument::create([
                 'user_id' => $user->id,
@@ -130,16 +133,14 @@ class AuthController extends Controller
                 'status' => 'PENDING',
             ]);
 
-            // Store Voter Card Document (Optional)
-            if ($request->hasFile('voter_file')) {
-                $voterPath = $request->file('voter_file')->store('documents', 'private');
-                UserDocument::create([
-                    'user_id' => $user->id,
-                    'type' => 'VOTER',
-                    'file_path' => $voterPath,
-                    'status' => 'PENDING',
-                ]);
-            }
+            // Store Voter Card Document (Mandatory)
+            $voterPath = $request->file('voter_file')->store('documents', 'private');
+            UserDocument::create([
+                'user_id' => $user->id,
+                'type' => 'VOTER',
+                'file_path' => $voterPath,
+                'status' => 'PENDING',
+            ]);
 
             // Generate cryptographically secure 6-digit OTP (5-minute expiration)
             $otp = (string) random_int(100000, 999999);
@@ -634,6 +635,18 @@ class AuthController extends Controller
             if (method_exists($user, 'tokens')) {
                 $user->tokens()->delete();
             }
+
+            SendFcmNotificationJob::dispatch(
+                [(string) $user->id],
+                null,
+                'Password Changed Successfully',
+                'Your NubiBill account password was recently reset via OTP. All prior sessions were signed out.',
+                [
+                    'target_screen' => 'dashboard',
+                    'category' => 'SECURITY',
+                    'type' => 'password_reset_security',
+                ]
+            );
 
             return ApiResponse::success(
                 ['email' => $email],
