@@ -17,6 +17,7 @@ use App\Models\PlanFeature;
 use App\Models\PlanLimit;
 use App\Models\SubscriptionAuditLog;
 use App\Models\SubscriptionPayment;
+use App\Services\MasterDataDependencyService;
 use App\Services\Subscription\Ed25519KeyManager;
 use App\Services\Subscription\Gateway\GatewayRegistryService;
 use App\Services\Subscription\Gateway\SubscriptionGatewayOrchestrator;
@@ -57,11 +58,14 @@ class SuperUserSubscriptionController extends Controller
         private readonly Ed25519KeyManager $keyManager,
         private readonly GatewayRegistryService $registry,
         private readonly SubscriptionGatewayOrchestrator $orchestrator,
+        private readonly ?MasterDataDependencyService $dependencies = null,
     ) {}
 
     public function indexPlans(Request $request): JsonResponse
     {
-        $query = Plan::query()->with(['features', 'limits']);
+        $query = $request->boolean('include_deleted')
+            ? Plan::withTrashed()->with(['features', 'limits'])
+            : Plan::query()->with(['features', 'limits']);
 
         if ($request->filled('visibility')) {
             $query->where('visibility', strtoupper((string) $request->query('visibility')));
@@ -227,6 +231,87 @@ class SuperUserSubscriptionController extends Controller
         ]);
 
         return ApiResponse::success($this->serializePlan($plan->fresh(['features', 'limits'])), 'Plan activation status updated.');
+    }
+
+    public function checkPlanDependencies(int $planId): JsonResponse
+    {
+        $deps = $this->dependencies ?? app(MasterDataDependencyService::class);
+        $check = $deps->checkSubscriptionPlanDependencies($planId);
+        if (! $check) {
+            return ApiResponse::error('Plan not found.', 404, null, 'PLAN_NOT_FOUND');
+        }
+
+        return ApiResponse::success($check, 'Subscription plan dependency check completed.');
+    }
+
+    public function destroyPlan(Request $request, int $planId): JsonResponse
+    {
+        $adminId = (string) $request->user()->id;
+        $validated = $request->validate([
+            'reason' => ['nullable', 'string', 'max:255'],
+        ]);
+        $deps = $this->dependencies ?? app(MasterDataDependencyService::class);
+
+        $outcome = DB::transaction(function () use ($adminId, $planId, $validated, $deps): array {
+            $plan = Plan::withTrashed()->lockForUpdate()->find($planId);
+            if (! $plan) {
+                return ['state' => 'not_found'];
+            }
+
+            $check = $deps->checkSubscriptionPlanDependencies($planId);
+            if ($check !== null && ! ($check['can_delete'] ?? false)) {
+                return [
+                    'state' => 'blocked',
+                    'check' => $check,
+                ];
+            }
+
+            $previous = $this->serializePlan($plan->load(['features', 'limits']));
+            $plan->is_active = false;
+            $plan->updated_by = $adminId;
+            $plan->save();
+            $plan->delete();
+
+            $this->recordGlobalAudit(
+                $adminId,
+                'subscription_plans',
+                (string) $plan->id,
+                'PLAN_DELETED',
+                $previous,
+                [
+                    'deleted_at' => $plan->deleted_at?->toIso8601String(),
+                    'reason' => $validated['reason'] ?? null,
+                ]
+            );
+
+            return [
+                'state' => 'deleted',
+                'id' => (string) $plan->id,
+            ];
+        }, 3);
+
+        if ($outcome['state'] === 'not_found') {
+            return ApiResponse::error('Plan not found.', 404, null, 'PLAN_NOT_FOUND');
+        }
+
+        if ($outcome['state'] === 'blocked') {
+            $check = $outcome['check'];
+            $reasons = $check['block_reasons'] ?? ['Cannot delete plan because protected references exist.'];
+
+            return ApiResponse::error(
+                $reasons[0] ?? 'Cannot delete plan because protected references exist.',
+                422,
+                ['deletion' => $reasons],
+                'DEPENDENCY_BLOCKED',
+                $check
+            );
+        }
+
+        return ApiResponse::success([
+            'deleted' => true,
+            'id' => $outcome['id'],
+            'status' => 'DELETED',
+        ], 'Subscription plan safely deleted.');
     }
 
     public function storePrivatePlan(Request $request): JsonResponse

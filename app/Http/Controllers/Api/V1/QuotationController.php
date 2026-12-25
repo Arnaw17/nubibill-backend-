@@ -348,6 +348,7 @@ class QuotationController extends Controller
             'due_paise' => 'nullable|integer|min:0',
             'due_date' => 'nullable|string',
             'payment_mode' => 'nullable|string',
+            'allow_negative_stock' => 'nullable|boolean',
             'lines' => 'nullable|array|min:1',
             'bill_discount_paise' => 'nullable|integer|min:0',
             'bill_discount_percent' => 'nullable|numeric|min:0|max:100',
@@ -457,7 +458,7 @@ class QuotationController extends Controller
                 $cashPaise = $preview['grandTotal'];
             }
 
-            $invoiceResult = $this->invoiceCreator->finalizeInvoice([
+            $finalizePayload = [
                 'request_id' => $requestId ?: "QTN_FIN_{$row->id}",
                 'business_id' => (string) $row->business_id,
                 'outlet_id' => (string) ($row->outlet_id ?: ($fields['outletId'] ?? '')),
@@ -479,7 +480,11 @@ class QuotationController extends Controller
                 'quotation_id' => $row->id,
                 'quotation_number' => (string) ($row->quotation_number ?? $row->id),
                 'enforce_payment_allocation' => true,
-            ]);
+            ];
+            if (array_key_exists('allow_negative_stock', $validated) && $validated['allow_negative_stock'] !== null) {
+                $finalizePayload['allow_negative_stock'] = (bool) $validated['allow_negative_stock'];
+            }
+            $invoiceResult = $this->invoiceCreator->finalizeInvoice($finalizePayload);
 
             $nowStr = (new \DateTimeImmutable)->format(\DateTimeInterface::ATOM);
             $dbNow = now();

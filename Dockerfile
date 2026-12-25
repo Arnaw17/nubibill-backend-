@@ -19,8 +19,8 @@ RUN apt-get update && apt-get install -y \
 RUN docker-php-ext-configure intl \
     && docker-php-ext-install pdo_mysql mbstring exif pcntl bcmath gd zip intl opcache
 
-# Enable Apache rewrite and headers modules
-RUN a2enmod rewrite headers
+# Enable Apache rewrite, headers, and request-timeout (Slowloris) modules
+RUN a2enmod rewrite headers reqtimeout
 
 # Configure Apache DocumentRoot to point to Laravel's /public directory
 ENV APACHE_DOCUMENT_ROOT=/var/www/html/public
@@ -31,17 +31,30 @@ RUN sed -ri -e 's!/var/www/!${APACHE_DOCUMENT_ROOT}!g' /etc/apache2/apache2.conf
 RUN sed -ri -e 's!Listen 80!Listen ${PORT}!g' /etc/apache2/ports.conf
 RUN sed -ri -e 's!<VirtualHost \*:80>!<VirtualHost \*:${PORT}>!g' /etc/apache2/sites-available/*.conf
 
-# Configure Apache & PHP settings for large OTA releases (up to 512MB)
+# Configure Apache & PHP settings: keep tight defaults globally and allow 512MB only on OTA/data-transfer routes
 RUN { \
     echo 'upload_max_filesize = 512M'; \
     echo 'post_max_size = 512M'; \
     echo 'memory_limit = 512M'; \
     echo 'max_execution_time = 600'; \
     echo 'max_input_time = 600'; \
+    echo 'expose_php = Off'; \
 } > /usr/local/etc/php/conf.d/uploads.ini \
     && { \
-    echo 'LimitRequestBody 536870912'; \
-    echo 'Timeout 600'; \
+    echo 'ServerTokens Prod'; \
+    echo 'ServerSignature Off'; \
+    echo 'TraceEnable Off'; \
+    echo 'LimitRequestBody 26214400'; \
+    echo 'LimitRequestFields 50'; \
+    echo 'LimitRequestFieldSize 8190'; \
+    echo 'LimitRequestLine 8190'; \
+    echo 'Timeout 60'; \
+    echo '<IfModule mod_reqtimeout.c>'; \
+    echo '    RequestReadTimeout header=10-20,MinRate=500 body=20,MinRate=500'; \
+    echo '</IfModule>'; \
+    echo '<LocationMatch "^/api/v1/(superuser/(releases|data-transfer)|telemetry/local-sql-chunk)">'; \
+    echo '    LimitRequestBody 536870912'; \
+    echo '</LocationMatch>'; \
 } > /etc/apache2/conf-available/limits.conf \
     && a2enconf limits
 

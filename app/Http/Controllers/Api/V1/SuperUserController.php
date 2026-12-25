@@ -8,6 +8,7 @@ use App\Jobs\SendFcmNotificationJob;
 use App\Models\User;
 use App\Services\FcmService;
 use App\Services\MasterDataAuditService;
+use App\Services\SuperUserBusinessSearchService;
 use Carbon\Carbon;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\JsonResponse;
@@ -57,13 +58,17 @@ class SuperUserController extends Controller
         if ($search !== '') {
             $like = "%{$search}%";
             $matchingStaffUids = $this->findStaffUidsMatchingSearch($search, $context);
-            $query->where(function ($owners) use ($like, $matchingStaffUids): void {
+            $matchingOwnerUidsByBusiness = $this->findOwnerUidsMatchingBusinessSearch($search, $context);
+            $query->where(function ($owners) use ($like, $matchingStaffUids, $matchingOwnerUidsByBusiness): void {
                 $owners
                     ->whereRaw('LOWER(name) LIKE ?', [$like])
                     ->orWhereRaw('LOWER(email) LIKE ?', [$like])
                     ->orWhere('phone', 'like', $like);
                 if ($matchingStaffUids !== []) {
                     $owners->orWhereIn('id', $matchingStaffUids);
+                }
+                if ($matchingOwnerUidsByBusiness !== []) {
+                    $owners->orWhereIn('id', $matchingOwnerUidsByBusiness);
                 }
             });
         }
@@ -107,6 +112,7 @@ class SuperUserController extends Controller
 
             $ownerId = null;
             $businessNames = [];
+            $businessItemsById = [];
             $primaryBusinessId = $owner->business_id ? (string) $owner->business_id : null;
             $staffRoles = [];
 
@@ -120,6 +126,12 @@ class SuperUserController extends Controller
                     $biz = $context['businessesByKey'][(string) $bId] ?? null;
                     if ($biz !== null) {
                         $primaryBusinessId ??= $biz['id'];
+                        $businessItemsById[$biz['id']] ??= [
+                            'id' => $biz['id'],
+                            'name' => $biz['name'],
+                            'category' => $biz['category'],
+                            'status' => $biz['status'],
+                        ];
                         if ($biz['name'] !== '' && ! in_array($biz['name'], $businessNames, true)) {
                             $businessNames[] = $biz['name'];
                         }
@@ -141,14 +153,26 @@ class SuperUserController extends Controller
                 $ownerId = (string) $owner->id;
                 foreach ($context['businessesByOwner'][$ownerId] ?? [] as $biz) {
                     $primaryBusinessId ??= $biz['id'];
+                    $businessItemsById[$biz['id']] ??= [
+                        'id' => $biz['id'],
+                        'name' => $biz['name'],
+                        'category' => $biz['category'],
+                        'status' => $biz['status'],
+                    ];
                     if ($biz['name'] !== '' && ! in_array($biz['name'], $businessNames, true)) {
                         $businessNames[] = $biz['name'];
                     }
                 }
-                if ($businessNames === [] && $primaryBusinessId !== null && isset($context['businessesByKey'][$primaryBusinessId])) {
-                    $bizName = $context['businessesByKey'][$primaryBusinessId]['name'];
-                    if ($bizName !== '') {
-                        $businessNames[] = $bizName;
+                if ($businessItemsById === [] && $primaryBusinessId !== null && isset($context['businessesByKey'][$primaryBusinessId])) {
+                    $biz = $context['businessesByKey'][$primaryBusinessId];
+                    $businessItemsById[$biz['id']] = [
+                        'id' => $biz['id'],
+                        'name' => $biz['name'],
+                        'category' => $biz['category'],
+                        'status' => $biz['status'],
+                    ];
+                    if ($biz['name'] !== '') {
+                        $businessNames[] = $biz['name'];
                     }
                 }
             }
@@ -193,6 +217,7 @@ class SuperUserController extends Controller
                 'businessId' => $primaryBusinessId,
                 'businessName' => $businessNames !== [] ? implode(', ', $businessNames) : null,
                 'businessNames' => $businessNames,
+                'businesses' => array_values($businessItemsById),
                 'createdBy' => $creatorId,
                 'createdByName' => $createdByName,
                 'createdByEmail' => $createdByEmail,
@@ -254,7 +279,22 @@ class SuperUserController extends Controller
                 $bizId = (string) ($fields['businessId'] ?? $row->business_id ?? $row->id);
                 $bizName = trim((string) ($fields['businessName'] ?? $fields['name'] ?? $row->name ?? ''));
                 $ownerUid = (string) ($fields['ownerUid'] ?? $row->owner_uid ?? '');
-                $entry = ['id' => $bizId, 'name' => $bizName, 'ownerUid' => $ownerUid];
+                $bizEmail = strtolower(trim((string) ($fields['email'] ?? '')));
+                $bizPhone = trim((string) ($fields['phone'] ?? ''));
+                $bizCategory = trim((string) ($fields['businessTypeName'] ?? $fields['businessType'] ?? ''));
+                $bizStatus = strtoupper(trim((string) ($fields['status'] ?? $row->status ?? 'ACTIVE')));
+                if (($fields['isActive'] ?? null) === false) {
+                    $bizStatus = 'INACTIVE';
+                }
+                $entry = [
+                    'id' => $bizId,
+                    'name' => $bizName,
+                    'ownerUid' => $ownerUid,
+                    'email' => $bizEmail,
+                    'phone' => $bizPhone,
+                    'category' => $bizCategory !== '' ? $bizCategory : null,
+                    'status' => $bizStatus !== '' ? $bizStatus : 'ACTIVE',
+                ];
 
                 foreach (array_unique(array_filter([$bizId, (string) ($row->business_id ?? ''), (string) $row->id])) as $alias) {
                     $businessesByKey[$alias] = $entry;
@@ -347,7 +387,7 @@ class SuperUserController extends Controller
 
         $matchingBusinessIds = [];
         foreach ($context['businessesByKey'] as $key => $biz) {
-            if (str_contains(strtolower($biz['name']), $search)) {
+            if ($this->businessMatchesSearch($biz, $search)) {
                 $matchingBusinessIds[] = (string) $key;
                 $matchingBusinessIds[] = (string) $biz['id'];
             }
@@ -372,6 +412,57 @@ class SuperUserController extends Controller
         }
 
         return array_values(array_unique($uids));
+    }
+
+    /**
+     * Find owner UIDs whose linked businesses match a search string.
+     *
+     * @return list<string>
+     */
+    private function findOwnerUidsMatchingBusinessSearch(string $search, array $context): array
+    {
+        $ownerUids = [];
+        foreach ($context['businessesByOwner'] as $ownerUid => $businesses) {
+            foreach ($businesses as $biz) {
+                if ($this->businessMatchesSearch($biz, $search)) {
+                    $ownerUids[] = (string) $ownerUid;
+                    break;
+                }
+            }
+        }
+
+        return array_values(array_unique($ownerUids));
+    }
+
+    /**
+     * @param  array<string, mixed>  $biz
+     */
+    private function businessMatchesSearch(array $biz, string $search): bool
+    {
+        return str_contains(strtolower((string) ($biz['id'] ?? '')), $search)
+            || str_contains(strtolower((string) ($biz['name'] ?? '')), $search)
+            || str_contains(strtolower((string) ($biz['email'] ?? '')), $search)
+            || str_contains(strtolower((string) ($biz['phone'] ?? '')), $search);
+    }
+
+    /**
+     * Paginated Central Business Search for Platform SuperUser operations.
+     */
+    public function searchBusinesses(Request $request, SuperUserBusinessSearchService $searchService): JsonResponse
+    {
+        $result = $searchService->search([
+            'q' => $request->query('q', $request->query('search', '')),
+            'business_id' => $request->query('business_id', ''),
+            'business_name' => $request->query('business_name', ''),
+            'email' => $request->query('email', ''),
+            'owner_email' => $request->query('owner_email', ''),
+            'phone' => $request->query('phone', ''),
+            'status' => $request->query('status', 'ALL'),
+            'page' => $request->query('page', 1),
+            'per_page' => $request->query('per_page', 20),
+        ]);
+
+        return ApiResponse::success($result, 'Businesses retrieved successfully.');
     }
 
     private function humanizeRoleId(string $roleId): string
