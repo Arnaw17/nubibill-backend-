@@ -311,6 +311,22 @@ class SuperUserComplaintAlertTest extends TestCase
             ->with(['alerts@nubibilling.com'])
             ->andReturn($pendingMail);
 
+        $supportPendingMail = Mockery::mock();
+        $supportPendingMail->shouldReceive('send')
+            ->once()
+            ->with(Mockery::type(\App\Mail\ComplaintTicketRaisedMail::class));
+
+        $supportMailer = Mockery::mock();
+        $supportMailer->shouldReceive('to')
+            ->once()
+            ->with($reporter->email)
+            ->andReturn($supportPendingMail);
+
+        Mail::shouldReceive('mailer')
+            ->once()
+            ->with('support')
+            ->andReturn($supportMailer);
+
         $response = $this->withHeader('Authorization', 'Bearer '.$token)
             ->postJson('/api/v1/complaints', [
                 'subject' => 'Sync stuck at 50%',

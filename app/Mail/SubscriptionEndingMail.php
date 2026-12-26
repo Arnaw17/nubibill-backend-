@@ -2,6 +2,7 @@
 
 namespace App\Mail;
 
+use App\Mail\Concerns\ResolvesMailerSender;
 use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailable;
 use Illuminate\Mail\Mailables\Content;
@@ -10,7 +11,7 @@ use Illuminate\Queue\SerializesModels;
 
 class SubscriptionEndingMail extends Mailable
 {
-    use Queueable, SerializesModels;
+    use Queueable, ResolvesMailerSender, SerializesModels;
 
     public function __construct(
         public string $recipientName,
@@ -32,7 +33,10 @@ class SubscriptionEndingMail extends Mailable
                 : "Reminder: Your NubiBill subscription for {$this->businessName} ends in {$this->daysRemaining} days",
         };
 
-        return new Envelope(subject: $subject);
+        return new Envelope(
+            from: $this->resolveMailerFromAddress('info'),
+            subject: $subject,
+        );
     }
 
     public function content(): Content

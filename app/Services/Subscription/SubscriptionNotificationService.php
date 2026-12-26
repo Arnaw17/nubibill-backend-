@@ -200,7 +200,7 @@ class SubscriptionNotificationService
             }
 
             try {
-                Mail::to((string) $owner->email)->send(new SubscriptionBillMail(
+                Mail::mailer('info')->to((string) $owner->email)->send(new SubscriptionBillMail(
                     recipientName: (string) ($owner->name ?: 'Business Owner'),
                     businessName: $businessName,
                     planName: (string) $subscription->plan_name_snapshot,
@@ -364,7 +364,7 @@ class SubscriptionNotificationService
             }
 
             try {
-                Mail::to((string) $owner->email)->send(new SubscriptionEndingMail(
+                Mail::mailer('info')->to((string) $owner->email)->send(new SubscriptionEndingMail(
                     recipientName: (string) ($owner->name ?: 'Business Owner'),
                     businessName: $businessName,
                     planName: $planName,

@@ -2,6 +2,7 @@
 
 namespace App\Mail;
 
+use App\Mail\Concerns\ResolvesMailerSender;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailable;
@@ -12,7 +13,7 @@ use Illuminate\Queue\SerializesModels;
 
 class SubscriptionBillMail extends Mailable
 {
-    use Queueable, SerializesModels;
+    use Queueable, ResolvesMailerSender, SerializesModels;
 
     public function __construct(
         public string $recipientName,
@@ -35,6 +36,7 @@ class SubscriptionBillMail extends Mailable
     public function envelope(): Envelope
     {
         return new Envelope(
+            from: $this->resolveMailerFromAddress('info'),
             subject: "Subscription Bill ({$this->billNumber}) - {$this->planName} | NubiBilling",
         );
     }

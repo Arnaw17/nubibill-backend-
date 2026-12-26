@@ -155,7 +155,7 @@ class AuthController extends Controller
 
             // Dispatch OTP email through configured SMTP provider
             try {
-                Mail::to($user->email)->send(new SendOtpMail($otp, EmailOtp::PURPOSE_REGISTRATION, 5));
+                Mail::mailer('noreply')->to($user->email)->send(new SendOtpMail($otp, EmailOtp::PURPOSE_REGISTRATION, 5));
             } catch (\Throwable $e) {
                 Log::error("SMTP delivery failure for registration OTP to [{$user->email}]: ".$e->getMessage());
                 // Throw exception so DB transaction rolls back cleanly
@@ -212,7 +212,7 @@ class AuthController extends Controller
         ]);
 
         try {
-            Mail::to($email)->send(new SendOtpMail($otp, EmailOtp::PURPOSE_REGISTRATION, 5));
+            Mail::mailer('noreply')->to($email)->send(new SendOtpMail($otp, EmailOtp::PURPOSE_REGISTRATION, 5));
         } catch (\Throwable $e) {
             Log::error("SMTP delivery failure for resend OTP to [{$email}]: ".$e->getMessage());
 
@@ -513,7 +513,7 @@ class AuthController extends Controller
         ]);
 
         try {
-            Mail::to($email)->send(new SendOtpMail($otp, EmailOtp::PURPOSE_FORGOT_PASSWORD, 5));
+            Mail::mailer('noreply')->to($email)->send(new SendOtpMail($otp, EmailOtp::PURPOSE_FORGOT_PASSWORD, 5));
         } catch (\Throwable $e) {
             Log::error("SMTP delivery failure for forgot password OTP to [{$email}]: ".$e->getMessage());
 
